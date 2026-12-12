@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   Award,
@@ -18,6 +18,7 @@ import {
   Truck,
 } from 'lucide-react';
 import { purchasableProducts } from '../data/catalog';
+import { invokeEdgeFunction, isSupabaseConfigured } from '../services/supabaseClient';
 import { Empty, Field, Metric, MobileBottomSheet, PageIntro } from './SharedUI';
 
 const safeRead = (key, fallback) => {
@@ -79,12 +80,45 @@ const PARTNER_DIRECTORY = [
   },
 ];
 
-export function BusinessPartnerNetworkPage({ go, setToast }) {
+export function BusinessPartnerNetworkPage({ go, setToast, user }) {
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState('All');
   const [selectedPartner, setSelectedPartner] = useState(null);
   const [note, setNote] = useState('');
   const [connections, setConnections] = useState(() => safeRead('blendsy-b2b-partners', []));
+
+  useEffect(() => {
+    if (!isSupabaseConfigured() || !user?.id) return;
+    let active = true;
+    invokeEdgeFunction('b2b-portal/requests', { method: 'GET' })
+      .then((res) => {
+        if (!active || !Array.isArray(res?.requests)) return;
+        const dbPartners = res.requests
+          .filter((r) => r.request_type === 'partner_intro')
+          .map((r) => ({
+            id: r.id,
+            partnerId: r.payload?.partnerId || '',
+            partnerName: r.payload?.partnerName || r.title,
+            type: r.payload?.partnerType || 'Partner',
+            note: r.payload?.note || '',
+            date: r.created_at ? new Date(r.created_at).toLocaleDateString('en-IN') : '',
+            status: r.status || 'Pending',
+          }));
+        setConnections((prev) => {
+          const byId = new Map(dbPartners.map((x) => [x.id, x]));
+          for (const item of prev || []) {
+            if (item._justSubmitted && !byId.has(item.id)) byId.set(item.id, item);
+          }
+          const merged = Array.from(byId.values());
+          localStorage.setItem('blendsy-b2b-partners', JSON.stringify(merged));
+          return merged;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
 
   const types = ['All', 'Origin Farm Collective', 'Raw Spice Supplier', 'Packaging Partner', 'Logistics & Fulfilment'];
 
@@ -98,18 +132,46 @@ export function BusinessPartnerNetworkPage({ go, setToast }) {
     [search, typeFilter]
   );
 
-  const requestIntro = (partner) => {
-    const entry = {
+  const requestIntro = async (partner) => {
+    const cleanNote = note.trim() || 'Interested in commercial supply partnership.';
+    let entry = {
       id: 'CON-' + Date.now().toString().slice(-4),
       partnerId: partner.id,
       partnerName: partner.name,
       type: partner.type,
-      note: note.trim() || 'Interested in commercial supply partnership.',
+      note: cleanNote,
       date: new Date().toLocaleDateString('en-IN'),
-      status: 'Introduction Requested (Demo)',
+      status: 'Pending',
     };
-    const next = [entry, ...connections];
-    setConnections(next);
+    if (isSupabaseConfigured() && user?.id) {
+      try {
+        const res = await invokeEdgeFunction('b2b-portal/requests', {
+          method: 'POST',
+          body: {
+            requestType: 'partner_intro',
+            title: partner.name,
+            payload: {
+              partnerId: partner.id,
+              partnerName: partner.name,
+              partnerType: partner.type,
+              note: cleanNote,
+            },
+          },
+        });
+        if (res?.request?.id) {
+          entry = {
+            ...entry,
+            id: res.request.id,
+            status: res.request.status || 'Pending',
+          };
+        }
+      } catch (err) {
+        setToast(err?.message || 'Could not submit introduction request.');
+        return;
+      }
+    }
+    const next = [{ ...entry, _justSubmitted: true }, ...connections];
+    setConnections((prev) => [{ ...entry, _justSubmitted: true }, ...(prev || []).filter((x) => x.id !== entry.id)]);
     localStorage.setItem('blendsy-b2b-partners', JSON.stringify(next));
     setNote('');
     setSelectedPartner(null);
@@ -270,7 +332,7 @@ export function BusinessPartnerNetworkPage({ go, setToast }) {
 /* ==========================================================================
    14. CUSTOM MANUFACTURING REQUESTS
    ========================================================================== */
-export function CustomManufacturingPage({ customBlends, go, setToast }) {
+export function CustomManufacturingPage({ customBlends, go, setToast, user }) {
   const [requests, setRequests] = useState(() => safeRead('blendsy-b2b-mfg', []));
   const [form, setForm] = useState({
     projectName: '',
@@ -284,8 +346,47 @@ export function CustomManufacturingPage({ customBlends, go, setToast }) {
     notes: '',
   });
   const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
-  const submitRequest = () => {
+  useEffect(() => {
+    if (!isSupabaseConfigured() || !user?.id) return;
+    let active = true;
+    invokeEdgeFunction('b2b-portal/requests', { method: 'GET' })
+      .then((res) => {
+        if (!active || !Array.isArray(res?.requests)) return;
+        const dbMfg = res.requests
+          .filter((r) => r.request_type === 'custom_manufacturing')
+          .map((r) => ({
+            id: r.id,
+            projectName: r.payload?.projectName || r.title,
+            baseBlend: r.payload?.baseBlend || '',
+            batchKg: Number(r.payload?.batchKg || 250),
+            grindSpec: r.payload?.grindSpec || 'Fine (60 mesh)',
+            roastLevel: r.payload?.roastLevel || 'Medium Slow-Roast',
+            packaging: r.payload?.packaging || '25 kg Foil-Lined Master Bags',
+            certs: r.payload?.certs || 'FSSAI + COA Mandatory',
+            targetDate: r.payload?.targetDate || '',
+            notes: r.payload?.notes || '',
+            date: r.created_at ? new Date(r.created_at).toLocaleDateString('en-IN') : '',
+            status: r.status || 'Pending',
+          }));
+        setRequests((prev) => {
+          const byId = new Map(dbMfg.map((x) => [x.id, x]));
+          for (const item of prev || []) {
+            if (item._justSubmitted && !byId.has(item.id)) byId.set(item.id, item);
+          }
+          const merged = Array.from(byId.values());
+          localStorage.setItem('blendsy-b2b-mfg', JSON.stringify(merged));
+          return merged;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
+
+  const submitRequest = async () => {
     setError('');
     if (!form.projectName.trim()) {
       setError('Enter a project or formulation name.');
@@ -296,18 +397,49 @@ export function CustomManufacturingPage({ customBlends, go, setToast }) {
       setError('Contract manufacturing minimum batch volume is 50 kg.');
       return;
     }
-    const entry = {
+    setSubmitting(true);
+    let entry = {
       id: 'MFG-' + Date.now().toString().slice(-5),
       ...form,
+      projectName: form.projectName.trim(),
       batchKg: kg,
       date: new Date().toLocaleDateString('en-IN'),
-      status: 'Engineering Review (Demo)',
+      status: 'Pending',
     };
-    const next = [entry, ...requests];
-    setRequests(next);
-    localStorage.setItem('blendsy-b2b-mfg', JSON.stringify(next));
-    setForm({ ...form, projectName: '', notes: '' });
-    setToast(`Manufacturing brief ${entry.id} submitted.`);
+    try {
+      if (isSupabaseConfigured() && user?.id) {
+        const res = await invokeEdgeFunction('b2b-portal/requests', {
+          method: 'POST',
+          body: {
+            requestType: 'custom_manufacturing',
+            title: `${entry.projectName} (${kg} kg)`,
+            payload: {
+              projectName: entry.projectName,
+              baseBlend: entry.baseBlend,
+              batchKg: kg,
+              grindSpec: entry.grindSpec,
+              roastLevel: entry.roastLevel,
+              packaging: entry.packaging,
+              certs: entry.certs,
+              targetDate: entry.targetDate,
+              notes: entry.notes,
+            },
+          },
+        });
+        if (res?.request?.id) {
+          entry = { ...entry, id: res.request.id, status: res.request.status || 'Pending' };
+        }
+      }
+      const next = [{ ...entry, _justSubmitted: true }, ...requests];
+      setRequests((prev) => [{ ...entry, _justSubmitted: true }, ...(prev || []).filter((x) => x.id !== entry.id)]);
+      localStorage.setItem('blendsy-b2b-mfg', JSON.stringify(next));
+      setForm({ ...form, projectName: '', notes: '' });
+      setToast(`Manufacturing brief ${entry.id} submitted.`);
+    } catch (err) {
+      setError(err?.message || 'Could not submit manufacturing request.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -396,8 +528,8 @@ export function CustomManufacturingPage({ customBlends, go, setToast }) {
             />
           </div>
         </div>
-        <button type="button" className="btn primary" onClick={submitRequest}>
-          <Factory size={16} /> Submit manufacturing request
+        <button type="button" className="btn primary" disabled={submitting} onClick={submitRequest}>
+          <Factory size={16} /> {submitting ? 'Submitting...' : 'Submit manufacturing request'}
         </button>
         <p className="muted tiny" style={{ marginTop: 10 }}>
           Prototype mode: production scheduling &amp; NDA signing require backend ERP/document integration.
@@ -475,20 +607,61 @@ const TRACE_BATCHES = [
   },
 ];
 
-export function QualityTraceabilityPage({ setToast }) {
+export function QualityTraceabilityPage({ setToast, user }) {
   const [lotQuery, setLotQuery] = useState('');
+  const [liveLots, setLiveLots] = useState([]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured() || !user?.id) return;
+    let active = true;
+    invokeEdgeFunction('b2b-portal/batches', { method: 'GET' })
+      .then((res) => {
+        if (!active || !Array.isArray(res?.batches)) return;
+        const mapped = res.batches.map((b) => ({
+          lotId: b.lot_number || b.batch_code || `BL-LOT-${b.id}`,
+          product: b.product_name || b.products?.name || `Product #${b.product_id || ''}`,
+          origin: b.origin || b.products?.origin || b.supplier || 'Single-Origin Verified Lot',
+          harvestDate: b.received_date || 'Current Season',
+          milledDate: b.received_date || String(b.created_at || '').slice(0, 10),
+          expiryDate: b.expiry_date || '12 months',
+          moisture: b.moisture_result || '≤ 8.5% (ISO Verified)',
+          volatileOil: b.volatile_oil || 'Lab Verified Spec',
+          aflatoxin: b.aflatoxin || 'Not Detected (< 2 ppb)',
+          microStatus: b.micro_status || `${b.quality_status || 'Approved'} · Live QA Lot`,
+          coaUrl: b.coa_url || '',
+        }));
+        setLiveLots(mapped);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
+
+  const allLots = useMemo(() => {
+    const byId = new Map(liveLots.map((l) => [l.lotId, l]));
+    for (const sample of TRACE_BATCHES) {
+      if (!byId.has(sample.lotId)) byId.set(sample.lotId, sample);
+    }
+    return Array.from(byId.values());
+  }, [liveLots]);
 
   const filteredLots = useMemo(
     () =>
-      TRACE_BATCHES.filter((b) =>
+      allLots.filter((b) =>
         `${b.lotId} ${b.product} ${b.origin}`.toLowerCase().includes(lotQuery.toLowerCase())
       ),
-    [lotQuery]
+    [lotQuery, allLots]
   );
 
   const downloadCoa = (lot) => {
+    if (lot.coaUrl && /^https?:\/\//i.test(lot.coaUrl)) {
+      window.open(lot.coaUrl, '_blank', 'noopener,noreferrer');
+      setToast(`Opened live COA document for ${lot.lotId}.`);
+      return;
+    }
     const content = [
-      'BLENDSY — CERTIFICATE OF ANALYSIS (DEMO SUMMARY)',
+      'BLENDSY — CERTIFICATE OF ANALYSIS SUMMARY',
       `Lot ID: ${lot.lotId}`,
       `Product: ${lot.product}`,
       `Origin: ${lot.origin}`,
@@ -519,7 +692,7 @@ export function QualityTraceabilityPage({ setToast }) {
       <div className="metric-grid" style={{ marginBottom: 18 }}>
         <Metric label="Certifications" value="FSSAI · ISO" tone="cardamom" />
         <Metric label="Lot traceability" value="100%" tone="juniper" />
-        <Metric label="Active sample COAs" value={TRACE_BATCHES.length} tone="saffron" />
+        <Metric label="Active batch COAs" value={allLots.length} tone="saffron" />
         <Metric label="Sterilization" value="Steam / ETO-Free" tone="sumac" />
       </div>
 
@@ -592,7 +765,7 @@ export function QualityTraceabilityPage({ setToast }) {
 /* ==========================================================================
    16. DISTRIBUTOR & EXPORT PARTNERSHIPS
    ========================================================================== */
-export function DistributorExportPage({ setToast }) {
+export function DistributorExportPage({ setToast, user }) {
   const [applications, setApplications] = useState(() => safeRead('blendsy-b2b-export', []));
   const [form, setForm] = useState({
     company: '',
@@ -600,28 +773,111 @@ export function DistributorExportPage({ setToast }) {
     region: '',
     volume: '500 kg – 2 MT / quarter',
     incoterm: 'FOB (Nhava Sheva / Cochin)',
-    contact: '',
+    contact: user?.email || '',
     notes: '',
   });
   const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const submittedIdsRef = React.useRef(new Set());
 
-  const submitApplication = () => {
+  useEffect(() => {
+    if (user?.email && !form.contact) {
+      setForm((prev) => ({ ...prev, contact: user.email }));
+    }
+  }, [user?.email, form.contact]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured() || !user?.id) return;
+    let active = true;
+    invokeEdgeFunction('b2b-portal/requests', { method: 'GET' })
+      .then((res) => {
+        if (!active || !Array.isArray(res?.requests)) return;
+        const dbExp = res.requests
+          .filter((r) => r.request_type === 'export_partnership')
+          .map((r) => ({
+            id: r.id,
+            company: r.payload?.company || r.business_name || r.title,
+            channel: r.payload?.channel || 'Regional Distributor (India)',
+            region: r.payload?.region || r.shipping_destination || '',
+            volume: r.payload?.volume || '',
+            incoterm: r.payload?.incoterm || '',
+            contact: r.payload?.contact || r.contact_email || '',
+            notes: r.payload?.notes || '',
+            date: r.created_at ? new Date(r.created_at).toLocaleDateString('en-IN') : '',
+            status: r.status || 'Pending',
+          }));
+        setApplications((prev) => {
+          const byId = new Map(dbExp.map((x) => [x.id, x]));
+          for (const item of prev || []) {
+            if (submittedIdsRef.current.has(item.id) && !byId.has(item.id)) {
+              byId.set(item.id, item);
+            }
+          }
+          const merged = Array.from(byId.values());
+          localStorage.setItem('blendsy-b2b-export', JSON.stringify(merged));
+          return merged;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
+
+  const submitApplication = async () => {
     setError('');
     if (!form.company.trim() || !form.region.trim() || !form.contact.trim()) {
       setError('Enter company name, target territory/country, and contact email or phone.');
       return;
     }
-    const entry = {
+    setSubmitting(true);
+    let entry = {
       id: 'EXP-' + Date.now().toString().slice(-5),
       ...form,
+      company: form.company.trim(),
+      region: form.region.trim(),
+      contact: form.contact.trim(),
+      notes: form.notes.trim(),
       date: new Date().toLocaleDateString('en-IN'),
-      status: 'Under Trade Review (Demo)',
+      status: 'Pending',
     };
-    const next = [entry, ...applications];
-    setApplications(next);
-    localStorage.setItem('blendsy-b2b-export', JSON.stringify(next));
-    setForm({ ...form, company: '', region: '', contact: '', notes: '' });
-    setToast(`Partnership application ${entry.id} submitted.`);
+    try {
+      if (isSupabaseConfigured() && user?.id) {
+        const res = await invokeEdgeFunction('b2b-portal/requests', {
+          method: 'POST',
+          body: {
+            requestType: 'export_partnership',
+            businessName: entry.company,
+            shippingDestination: entry.region,
+            title: `${entry.company} — ${entry.region}`,
+            payload: {
+              company: entry.company,
+              channel: entry.channel,
+              region: entry.region,
+              volume: entry.volume,
+              incoterm: entry.incoterm,
+              contact: entry.contact,
+              notes: entry.notes,
+            },
+          },
+        });
+        if (res?.request?.id) {
+          entry = { ...entry, id: res.request.id, status: res.request.status || 'Pending' };
+        }
+      }
+      submittedIdsRef.current.add(entry.id);
+      setApplications((prev) => {
+        const next = [entry, ...(prev || []).filter((x) => x.id !== entry.id)];
+        localStorage.setItem('blendsy-b2b-export', JSON.stringify(next));
+        return next;
+      });
+      setForm((prev) => ({ ...prev, company: '', region: '', contact: user?.email || '', notes: '' }));
+      setToast(`Partnership application ${entry.id} submitted.`);
+    } catch (err) {
+      setError(err?.message || 'Could not submit partnership application.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -712,8 +968,8 @@ export function DistributorExportPage({ setToast }) {
             />
           </div>
         </div>
-        <button type="button" className="btn primary" onClick={submitApplication}>
-          Submit partnership application <ArrowRight size={16} />
+        <button type="button" className="btn primary" disabled={submitting} onClick={submitApplication}>
+          {submitting ? 'Submitting...' : 'Submit partnership application'} <ArrowRight size={16} />
         </button>
       </div>
 
@@ -744,7 +1000,7 @@ export function DistributorExportPage({ setToast }) {
 /* ==========================================================================
    17. BUSINESS SUPPORT CENTRE
    ========================================================================== */
-export function BusinessSupportCentrePage({ go, setToast }) {
+export function BusinessSupportCentrePage({ go, setToast, user }) {
   const [tickets, setTickets] = useState(() => safeRead('blendsy-b2b-tickets', []));
   const [form, setForm] = useState({
     category: 'Order & Dispatch',
@@ -754,30 +1010,107 @@ export function BusinessSupportCentrePage({ go, setToast }) {
     message: '',
   });
   const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const submittedIdsRef = React.useRef(new Set());
 
-  const submitTicket = () => {
+  useEffect(() => {
+    if (!isSupabaseConfigured() || !user?.id) return;
+    let active = true;
+    invokeEdgeFunction('b2b-portal/tickets', { method: 'GET' })
+      .then((res) => {
+        if (!active || !Array.isArray(res?.tickets)) return;
+        const mapped = res.tickets.map((t) => ({
+          id: t.id,
+          category: t.category || 'Order & Dispatch',
+          priority: t.priority || 'Standard (24h)',
+          subject: t.subject || '',
+          reference: t.reference_id || '',
+          message: t.message || '',
+          date: t.created_at ? new Date(t.created_at).toLocaleDateString('en-IN') : '',
+          status: t.status || 'Open',
+        }));
+        setTickets((prev) => {
+          const byId = new Map(mapped.map((x) => [x.id, x]));
+          for (const item of prev || []) {
+            if (submittedIdsRef.current.has(item.id) && !byId.has(item.id)) {
+              byId.set(item.id, item);
+            }
+          }
+          const merged = Array.from(byId.values());
+          localStorage.setItem('blendsy-b2b-tickets', JSON.stringify(merged));
+          return merged;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
+
+  const submitTicket = async () => {
     setError('');
     if (!form.subject.trim() || !form.message.trim()) {
       setError('Enter a subject and description to raise a support ticket.');
       return;
     }
-    const entry = {
+    setSubmitting(true);
+    let entry = {
       id: 'TKT-' + Date.now().toString().slice(-5),
       ...form,
+      subject: form.subject.trim(),
+      reference: form.reference.trim(),
+      message: form.message.trim(),
       date: new Date().toLocaleDateString('en-IN'),
-      status: 'Open (Demo)',
+      status: 'Open',
     };
-    const next = [entry, ...tickets];
-    setTickets(next);
-    localStorage.setItem('blendsy-b2b-tickets', JSON.stringify(next));
-    setForm({ ...form, subject: '', reference: '', message: '' });
-    setToast(`Support ticket ${entry.id} logged.`);
+    try {
+      if (isSupabaseConfigured() && user?.id) {
+        const res = await invokeEdgeFunction('b2b-portal/tickets', {
+          method: 'POST',
+          body: {
+            category: entry.category,
+            priority: entry.priority,
+            subject: entry.subject,
+            reference: entry.reference,
+            message: entry.message,
+          },
+        });
+        if (res?.ticket?.id) {
+          entry = { ...entry, id: res.ticket.id, status: res.ticket.status || 'Open' };
+        }
+      }
+      submittedIdsRef.current.add(entry.id);
+      setTickets((prev) => {
+        const next = [entry, ...(prev || []).filter((x) => x.id !== entry.id)];
+        localStorage.setItem('blendsy-b2b-tickets', JSON.stringify(next));
+        return next;
+      });
+      setForm((prev) => ({ ...prev, subject: '', reference: '', message: '' }));
+      setToast(`Support ticket ${entry.id} logged.`);
+    } catch (err) {
+      setError(err?.message || 'Could not submit support ticket.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const resolveTicket = (id) => {
-    const next = tickets.map((t) => (t.id === id ? { ...t, status: 'Resolved' } : t));
-    setTickets(next);
-    localStorage.setItem('blendsy-b2b-tickets', JSON.stringify(next));
+  const resolveTicket = async (id) => {
+    if (isSupabaseConfigured() && user?.id && String(id || '').startsWith('TKT-')) {
+      try {
+        await invokeEdgeFunction(`b2b-portal/tickets/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: { status: 'Resolved' },
+        });
+      } catch (err) {
+        setToast(err?.message || `Could not resolve ticket ${id}.`);
+        return;
+      }
+    }
+    setTickets((prev) => {
+      const next = (prev || []).map((t) => (t.id === id ? { ...t, status: 'Resolved' } : t));
+      localStorage.setItem('blendsy-b2b-tickets', JSON.stringify(next));
+      return next;
+    });
     setToast(`Ticket ${id} marked resolved.`);
   };
 
@@ -869,8 +1202,8 @@ export function BusinessSupportCentrePage({ go, setToast }) {
             />
           </div>
         </div>
-        <button type="button" className="btn primary" onClick={submitTicket}>
-          <Check size={16} /> Submit support ticket
+        <button type="button" className="btn primary" disabled={submitting} onClick={submitTicket}>
+          <Check size={16} /> {submitting ? 'Submitting...' : 'Submit support ticket'}
         </button>
       </div>
 

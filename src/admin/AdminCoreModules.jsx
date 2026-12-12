@@ -11,7 +11,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { adminFetch, inr, uploadAdminFile } from './adminApi';
+import { adminFetch, buildProductPrimaryPath, extractFileExtension, inr, resolveMediaUrl, uploadAdminFile } from './adminApi';
 
 /* ==========================================================================
    1. ADMIN DASHBOARD
@@ -236,7 +236,12 @@ export function AdminProducts({ setToast }) {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const up = await uploadAdminFile(file);
+      const skuKey = editing?.sku || editing?.name || 'product';
+      const up = await uploadAdminFile(file, {
+        bucket: 'product-images',
+        folder: 'products',
+        path: buildProductPrimaryPath(skuKey, extractFileExtension(file, 'png')),
+      });
       setEditing((prev) => ({ ...prev, image: up.url }));
       setToast('Product image uploaded.');
     } catch (err) {
@@ -321,7 +326,7 @@ export function AdminProducts({ setToast }) {
                 <tr key={p.id}>
                   <td>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                      <img src={p.image} alt={p.name} className="admin-thumb" />
+                      <img src={resolveMediaUrl(p.image)} alt={p.name} className="admin-thumb" />
                       <div>
                         <b>{p.name}</b>
                         <div style={{ fontSize: 11, color: '#77685e' }}>{p.sku} · {p.kind} · {p.unit}</div>
@@ -468,9 +473,15 @@ export function AdminOrders({ shippingFocus = false, setToast, focusOrderId = nu
 
   const openOrder = (o) => {
     setSelected(o);
+    const uiPayStatus =
+      o.payment_status === 'Paid'
+        ? 'Successful'
+        : o.payment_status === 'COD_Pending'
+          ? 'COD'
+          : o.payment_status || 'Pending';
     setForm({
       fulfilmentStatus: o.fulfilment_status,
-      paymentStatus: o.payment_status,
+      paymentStatus: uiPayStatus,
       courier: o.courier || '',
       awbNumber: o.awb_number || '',
       estimatedDelivery: o.estimated_delivery || '',
@@ -536,7 +547,7 @@ export function AdminOrders({ shippingFocus = false, setToast, focusOrderId = nu
                     <td><b>{o.customer_name}</b><div style={{ fontSize: 11, color: '#8a7b70' }}>{o.customer_email || o.customer_phone}</div></td>
                     <td><span className="admin-pill">{o.channel}</span></td>
                     <td><b>{inr(o.total)}</b></td>
-                    <td><span className={`admin-pill ${o.payment_status === 'Successful' ? 'green' : 'amber'}`}>{o.payment_status}</span></td>
+                    <td><span className={`admin-pill ${['Successful', 'Paid'].includes(o.payment_status) ? 'green' : 'amber'}`}>{o.payment_status}</span></td>
                     <td>
                       <span className={`admin-pill ${o.fulfilment_status === 'Delivered' ? 'green' : o.fulfilment_status === 'Cancelled' ? 'red' : 'amber'}`}>{o.fulfilment_status}</span>
                       {o.awb_number ? <div style={{ fontSize: 11, color: '#6b5c53' }}>{o.courier} · {o.awb_number}</div> : null}

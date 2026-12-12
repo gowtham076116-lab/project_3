@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -35,19 +35,29 @@ export function MyPantryPage({
   onRequireAuth,
   liveProducts,
 }) {
+  const catalogSource = liveProducts && liveProducts.length > 0 ? liveProducts : purchasableProducts;
   const [pantryView, setPantryView] = useState('pantry'); // 'pantry' | 'subscriptions'
   const [subscribeTarget, setSubscribeTarget] = useState(null);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState('All');
   const [adding, setAdding] = useState(false);
-  const [newName, setNewName] = useState(purchasableProducts[0].name);
+  const [newName, setNewName] = useState(() => catalogSource[0]?.name || purchasableProducts[0].name);
   const [newQty, setNewQty] = useState('100');
   const [newUnit, setNewUnit] = useState('g');
   const [newExpiry, setNewExpiry] = useState('2027-06-01');
 
+  useEffect(() => {
+    if (catalogSource.length > 0 && !catalogSource.some((p) => p.name === newName)) {
+      setNewName(catalogSource[0].name);
+    }
+  }, [catalogSource, newName]);
+
   const persist = (next) => {
     setPantry(next);
     localStorage.setItem('blendsy-pantry', JSON.stringify(next));
+    if (user?.id) {
+      localStorage.setItem(`blendsy-pantry-${user.id}`, JSON.stringify(next));
+    }
   };
 
   const getStatus = (item) => {
@@ -90,7 +100,7 @@ export function MyPantryPage({
 
   const addIngredient = (e) => {
     e.preventDefault();
-    const matched = purchasableProducts.find((p) => p.name === newName);
+    const matched = catalogSource.find((p) => p.name === newName);
     const entry = {
       id: 'pantry-' + Date.now(),
       productId: matched?.id || null,
@@ -129,14 +139,19 @@ export function MyPantryPage({
   };
 
   const restockToCart = (item) => {
-    const prod = purchasableProducts.find((p) => p.id === item.productId) || {
-      id: item.productId || item.id,
-      name: item.name,
-      kind: item.category,
-      unit: '100 g',
-      image: item.image,
-      price: null,
-    };
+    const prod =
+      catalogSource.find(
+        (p) =>
+          (item.productId !== null && item.productId !== undefined && String(p.id) === String(item.productId)) ||
+          p.name.toLowerCase() === String(item.name || '').toLowerCase()
+      ) || {
+        id: item.productId || item.id,
+        name: item.name,
+        kind: item.category,
+        unit: '100 g',
+        image: item.image,
+        price: 179,
+      };
     add(prod, 1);
   };
 
@@ -244,7 +259,7 @@ export function MyPantryPage({
                 <div className="field">
                   <label>Spice / Ingredient</label>
                   <select value={newName} onChange={(e) => setNewName(e.target.value)}>
-                    {purchasableProducts.map((p) => (
+                    {catalogSource.map((p) => (
                       <option key={p.id} value={p.name}>
                         {p.name}
                       </option>

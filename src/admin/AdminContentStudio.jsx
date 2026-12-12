@@ -329,7 +329,7 @@ export function AdminContentStudio({ setToast, promoteProduct = null, onConsumeP
 
     setUploadingField(field);
     try {
-      const up = await uploadAdminFile(file);
+      const up = await uploadAdminFile(file, { bucket: 'product-images', folder: 'banners' });
       if (field === 'library') {
         setToast(`Uploaded "${file.name}" to Global Content Library.`);
         await loadAll();

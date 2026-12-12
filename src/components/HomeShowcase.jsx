@@ -274,7 +274,13 @@ export function HomeShowcase({
 
   const handleSlideCta = (slide) => {
     if (slide.productId) {
-      const found = products.find((p) => p.id === slide.productId);
+      const staticMatch = products.find((p) => String(p.id) === String(slide.productId));
+      const found =
+        activeProducts.find(
+          (p) =>
+            String(p.id) === String(slide.productId) ||
+            (staticMatch && p.name.toLowerCase() === staticMatch.name.toLowerCase())
+        ) || staticMatch;
       if (found) {
         onOpenProduct(found);
         return;

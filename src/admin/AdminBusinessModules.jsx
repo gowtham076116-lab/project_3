@@ -1,6 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Download, Plus, Search, ShieldCheck, Upload, X } from 'lucide-react';
-import { adminFetch, inr, uploadAdminFile } from './adminApi';
+import {
+  adminFetch,
+  buildBatchCoaPath,
+  extractFileExtension,
+  fetchSupabaseCustomers,
+  inr,
+  resolveMediaUrl,
+  updateSupabaseCustomerStatus,
+  uploadAdminFile,
+} from './adminApi';
 
 /* ==========================================================================
    5. CUSTOMERS
@@ -10,16 +19,24 @@ export function AdminCustomers({ setToast }) {
   const [search, setSearch] = useState('');
 
   const load = async () => {
-    const res = await adminFetch('/api/admin/customers');
-    setCustomers(res.customers || []);
+    try {
+      const res = await fetchSupabaseCustomers();
+      setCustomers(res.customers || []);
+    } catch (err) {
+      setToast?.(err.message || 'Could not load customers from Supabase.');
+    }
   };
   useEffect(() => { load(); }, []);
 
   const toggleStatus = async (c) => {
-    const next = c.status === 'active' ? 'suspended' : 'active';
-    await adminFetch(`/api/admin/customers/${encodeURIComponent(c.id)}`, { method: 'PATCH', body: { status: next } });
-    setToast(`Customer ${c.name} marked ${next}.`);
-    load();
+    try {
+      const next = c.status === 'active' ? 'suspended' : 'active';
+      await updateSupabaseCustomerStatus(c.id, next);
+      setToast(`Customer ${c.name} marked ${next}.`);
+      load();
+    } catch (err) {
+      setToast?.(err.message || 'Could not update customer status.');
+    }
   };
 
   const visible = customers.filter((c) => `${c.name} ${c.email} ${c.phone} ${c.city}`.toLowerCase().includes(search.toLowerCase()));
@@ -344,7 +361,12 @@ export function AdminQuality({ setToast }) {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const up = await uploadAdminFile(file);
+      const batchCode = batch.batch_code || String(batch.id || 'coa');
+      const up = await uploadAdminFile(file, {
+        bucket: 'coa-documents',
+        folder: batchCode,
+        path: buildBatchCoaPath(batchCode, extractFileExtension(file, 'pdf')),
+      });
       await adminFetch(`/api/admin/batches/${batch.id}`, { method: 'PATCH', body: { coaUrl: up.url, coaFilename: file.name, qualityStatus: 'Approved' } });
       setToast(`COA attached to ${batch.batch_code} and linked to Customer Portal.`);
       load();
@@ -378,7 +400,7 @@ export function AdminQuality({ setToast }) {
                   <td style={{ fontSize: 12 }}>{b.moisture_result} · {b.micro_status}</td>
                   <td>
                     <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                      {b.coa_url ? <a href={b.coa_url} target="_blank" rel="noreferrer" className="admin-btn sm"><Download size={12} /> View COA</a> : null}
+                      {b.coa_url ? <a href={resolveMediaUrl(b.coa_url, { bucket: 'coa-documents' })} target="_blank" rel="noreferrer" className="admin-btn sm"><Download size={12} /> View COA</a> : null}
                       <label className="admin-btn sm"><Upload size={12} /> Upload COA<input type="file" accept=".pdf,image/*" style={{ display: 'none' }} onChange={(e) => attachCoa(b, e)} /></label>
                     </div>
                   </td>
@@ -668,19 +690,37 @@ export function AdminSettings({ admin, setToast, viewMode = 'settings' }) {
 
   const load = async () => {
     try {
-      const res = await adminFetch('/api/admin/users');
-      setUsers(res.users || []);
+      const [res, setRes] = await Promise.all([
+        adminFetch('/api/admin/users'),
+        adminFetch('/api/admin/settings').catch(() => null),
+      ]);
+      setUsers(res.users || res.admins || []);
       setLogs(res.logs || []);
+      if (setRes?.settings?.general && typeof setRes.settings.general === 'object') {
+        setPrefs((prev) => {
+          const merged = { ...prev, ...setRes.settings.general };
+          localStorage.setItem('blendsy-admin-prefs', JSON.stringify(merged));
+          return merged;
+        });
+      }
     } catch {
       // Non-super-admin staff retains graceful empty state if /api/admin/users is restricted
     }
   };
   useEffect(() => { load(); }, [viewMode]);
 
-  const savePrefs = (e) => {
+  const savePrefs = async (e) => {
     e.preventDefault();
     localStorage.setItem('blendsy-admin-prefs', JSON.stringify(prefs));
-    setToast('Administrative configuration saved.');
+    try {
+      await adminFetch('/api/admin/settings', {
+        method: 'PATCH',
+        body: { key: 'general', value: prefs },
+      });
+      setToast('Administrative configuration saved.');
+    } catch (err) {
+      setToast(err.message || 'Could not save settings to server.');
+    }
   };
 
   const createAdmin = async (e) => {

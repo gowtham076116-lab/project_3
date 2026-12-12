@@ -962,16 +962,20 @@ export function CreatorRegisterPage({ onSubmitCreator, goDashboard, setToast }) 
     setToast('Application progress saved locally.');
   };
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
     if (!form.name?.trim() || !form.email?.includes('@') || !form.phone?.trim() || !form.bio?.trim() || !form.speciality?.trim()) {
       setError('Please complete your name, email, phone, bio and spice speciality.');
       return;
     }
-    onSubmitCreator(form);
-    localStorage.removeItem('blendsy-creator-draft');
-    setSubmitted(true);
+    try {
+      await onSubmitCreator(form);
+      localStorage.removeItem('blendsy-creator-draft');
+      setSubmitted(true);
+    } catch (err) {
+      setError(err?.message || 'Could not submit your creator application. Please try again.');
+    }
   };
 
   if (submitted) {

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   ArrowUpRight,
@@ -18,10 +18,19 @@ import {
   Trash2,
 } from 'lucide-react';
 import { money, purchasableProducts } from '../data/catalog';
+import { invokeEdgeFunction, isSupabaseConfigured } from '../services/supabaseClient';
+import { buildOrderInvoicePath, getInvoiceSignedUrl, uploadUserDocument } from '../services/storageService';
 import { AnimatedIcon, Empty, Field, Metric, MobileBottomSheet, PageIntro, ProductArt, ProductGrid } from './SharedUI';
 
-const getMoqKg = (p) => parseInt(p.moq || '5', 10) || 5;
-const getBulkRatePerKg = (p) => (p.kind === 'Signature Masalas' ? 620 : p.kind === 'Whole Spices' ? 780 : 480);
+const getMoqKg = (p) => Number(p.moqKg) || parseInt(p.moq || '5', 10) || 5;
+const getBulkRatePerKg = (p) =>
+  Number(p.wholesalePrice) > 0
+    ? Number(p.wholesalePrice)
+    : p.kind === 'Signature Masalas'
+      ? 620
+      : p.kind === 'Whole Spices'
+        ? 780
+        : 480;
 const getProductSpecs = (p) => ({
   origin: p.origin || 'Single-region Indian origin lots',
   grade: p.kind === 'Whole Spices' ? 'Grade-A Bold / Sortex 99.5%' : 'Commercial Foodservice Grade-1',
@@ -231,14 +240,16 @@ export function WholesaleCataloguePage({
   add,
   go,
   onOpenProduct,
+  liveProducts = [],
 }) {
   const [specProduct, setSpecProduct] = useState(null);
   const [tierKg, setTierKg] = useState(25);
-  const categories = ['All', ...new Set(purchasableProducts.map((p) => p.kind))];
-  const filtered = purchasableProducts.filter(
+  const catalogSource = liveProducts && liveProducts.length > 0 ? liveProducts : purchasableProducts;
+  const categories = ['All', ...new Set(catalogSource.map((p) => p.kind))];
+  const filtered = catalogSource.filter(
     (p) =>
       (category === 'All' || p.kind === category) &&
-      `${p.name} ${p.kind} ${p.note}`.toLowerCase().includes(query.toLowerCase())
+      `${p.name} ${p.kind} ${p.note || ''}`.toLowerCase().includes(query.toLowerCase())
   );
 
   return (
@@ -395,39 +406,137 @@ export function WholesaleCataloguePage({
   );
 }
 
-export function BulkOrdersPage({ add, go, setToast }) {
+export function BulkOrdersPage({ add, go, setToast, liveProducts = [], user }) {
+  const catalogSource = liveProducts && liveProducts.length > 0 ? liveProducts : purchasableProducts;
   const [quantities, setQuantities] = useState({});
   const [moqError, setMoqError] = useState('');
-  const [drafts, setDrafts] = useState(() =>
-    JSON.parse(localStorage.getItem('blendsy-b2b-drafts') || '[]')
-  );
-  const [schedules, setSchedules] = useState(() =>
-    JSON.parse(localStorage.getItem('blendsy-b2b-schedules') || '[]')
-  );
-  const [schedSku, setSchedSku] = useState(purchasableProducts[0].name);
+  const [drafts, setDrafts] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem('blendsy-b2b-drafts') || '[]');
+    } catch {
+      return [];
+    }
+  });
+  const [schedules, setSchedules] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem('blendsy-b2b-schedules') || '[]');
+    } catch {
+      return [];
+    }
+  });
+  const [schedSku, setSchedSku] = useState(() => catalogSource[0]?.name || purchasableProducts[0].name);
   const [schedQty, setSchedQty] = useState('25');
   const [schedCadence, setSchedCadence] = useState('Monthly');
 
-  const addSchedule = () => {
+  useEffect(() => {
+    if (catalogSource.length > 0 && !catalogSource.some((p) => p.name === schedSku)) {
+      setSchedSku(catalogSource[0].name);
+    }
+  }, [catalogSource, schedSku]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured() || !user?.id) return;
+    let active = true;
+    invokeEdgeFunction('b2b-portal/requests', { method: 'GET' })
+      .then((res) => {
+        if (!active || !Array.isArray(res?.requests)) return;
+        const dbDrafts = res.requests
+          .filter((r) => r.request_type === 'bulk_draft')
+          .map((r) => ({
+            id: r.id,
+            date: r.payload?.date || (r.created_at ? new Date(r.created_at).toLocaleDateString('en-IN') : ''),
+            items: Array.isArray(r.payload?.items) ? r.payload.items : [],
+          }));
+        const dbSchedules = res.requests
+          .filter((r) => r.request_type === 'recurring_schedule')
+          .map((r) => ({
+            id: r.id,
+            sku: r.payload?.sku || r.title,
+            qty: Number(r.payload?.qty) || 25,
+            cadence: r.payload?.cadence || 'Monthly',
+            autoReorder: r.payload?.autoReorder !== false,
+            nextDispatch: r.payload?.nextDispatch || new Date(Date.now() + 14 * 86400000).toLocaleDateString('en-IN'),
+          }));
+        setDrafts((prev) => {
+          const byId = new Map(dbDrafts.map((d) => [d.id, d]));
+          for (const local of prev || []) {
+            if (local._justSubmitted && !byId.has(local.id)) byId.set(local.id, local);
+          }
+          const merged = Array.from(byId.values());
+          localStorage.setItem('blendsy-b2b-drafts', JSON.stringify(merged));
+          return merged;
+        });
+        setSchedules((prev) => {
+          const byId = new Map(dbSchedules.map((s) => [s.id, s]));
+          for (const local of prev || []) {
+            if (local._justSubmitted && !byId.has(local.id)) byId.set(local.id, local);
+          }
+          const merged = Array.from(byId.values());
+          localStorage.setItem('blendsy-b2b-schedules', JSON.stringify(merged));
+          return merged;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
+
+  const addSchedule = async () => {
     const qtyNum = Math.max(5, Number(schedQty) || 25);
-    const entry = {
+    const nextDispatch = new Date(Date.now() + 14 * 86400000).toLocaleDateString('en-IN');
+    let entry = {
       id: 'SCH-' + Date.now().toString().slice(-4),
       sku: schedSku,
       qty: qtyNum,
       cadence: schedCadence,
       autoReorder: true,
-      nextDispatch: new Date(Date.now() + 14 * 86400000).toLocaleDateString('en-IN'),
+      nextDispatch,
+      _justSubmitted: true,
     };
-    const next = [entry, ...schedules];
-    setSchedules(next);
-    localStorage.setItem('blendsy-b2b-schedules', JSON.stringify(next));
+    if (isSupabaseConfigured() && user?.id) {
+      try {
+        const res = await invokeEdgeFunction('b2b-portal/requests', {
+          method: 'POST',
+          body: {
+            requestType: 'recurring_schedule',
+            title: `${schedSku} (${qtyNum} kg · ${schedCadence})`,
+            payload: { sku: schedSku, qty: qtyNum, cadence: schedCadence, autoReorder: true, nextDispatch },
+          },
+        });
+        if (res?.request?.id) entry = { ...entry, id: res.request.id };
+      } catch (err) {
+        setToast(err?.message || 'Could not save recurring schedule to server.');
+        return;
+      }
+    }
+    setSchedules((prev) => {
+      const next = [entry, ...prev];
+      localStorage.setItem('blendsy-b2b-schedules', JSON.stringify(next));
+      return next;
+    });
     setToast(`Recurring ${schedCadence} schedule created for ${schedSku}.`);
   };
 
-  const toggleAutoReorder = (id) => {
-    const next = schedules.map((s) => (s.id === id ? { ...s, autoReorder: !s.autoReorder } : s));
-    setSchedules(next);
-    localStorage.setItem('blendsy-b2b-schedules', JSON.stringify(next));
+  const toggleAutoReorder = async (id) => {
+    const target = schedules.find((s) => s.id === id);
+    if (!target) return;
+    const nextAuto = !target.autoReorder;
+    setSchedules((prev) => {
+      const next = prev.map((s) => (s.id === id ? { ...s, autoReorder: nextAuto } : s));
+      localStorage.setItem('blendsy-b2b-schedules', JSON.stringify(next));
+      return next;
+    });
+    if (isSupabaseConfigured() && user?.id && String(id || '').startsWith('B2B-')) {
+      try {
+        await invokeEdgeFunction(`b2b-portal/requests/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: { autoReorder: nextAuto },
+        });
+      } catch {
+        // non-blocking
+      }
+    }
   };
 
   const addWithMoqCheck = (p) => {
@@ -444,17 +553,42 @@ export function BulkOrdersPage({ add, go, setToast }) {
     add({ ...p, unit: '1 kg bulk', price: unitPrice }, q);
   };
 
-  const saveDraft = () => {
-    const items = purchasableProducts
+  const saveDraft = async () => {
+    const items = catalogSource
       .filter((p) => Number(quantities[p.id]) >= getMoqKg(p))
       .map((p) => ({ name: p.name, qty: Number(quantities[p.id]) }));
     if (items.length === 0) {
       setToast('Enter at least one valid MOQ quantity to save a draft.');
       return;
     }
-    const next = [{ id: 'DFT-' + Date.now().toString().slice(-4), date: new Date().toLocaleDateString('en-IN'), items }, ...drafts];
-    setDrafts(next);
-    localStorage.setItem('blendsy-b2b-drafts', JSON.stringify(next));
+    const dateStr = new Date().toLocaleDateString('en-IN');
+    let entry = {
+      id: 'DFT-' + Date.now().toString().slice(-4),
+      date: dateStr,
+      items,
+      _justSubmitted: true,
+    };
+    if (isSupabaseConfigured() && user?.id) {
+      try {
+        const res = await invokeEdgeFunction('b2b-portal/requests', {
+          method: 'POST',
+          body: {
+            requestType: 'bulk_draft',
+            title: `Bulk Draft (${items.length} SKU${items.length === 1 ? '' : 's'})`,
+            payload: { date: dateStr, items },
+          },
+        });
+        if (res?.request?.id) entry = { ...entry, id: res.request.id };
+      } catch (err) {
+        setToast(err?.message || 'Could not save bulk draft to server.');
+        return;
+      }
+    }
+    setDrafts((prev) => {
+      const next = [entry, ...prev];
+      localStorage.setItem('blendsy-b2b-drafts', JSON.stringify(next));
+      return next;
+    });
     setToast('Bulk draft order saved.');
   };
 
@@ -478,7 +612,7 @@ export function BulkOrdersPage({ add, go, setToast }) {
           <b>Qty (kg)</b>
           <b />
         </div>
-        {purchasableProducts.map((p) => {
+        {catalogSource.map((p) => {
           const moq = getMoqKg(p);
           const rate = getBulkRatePerKg(p);
           return (
@@ -540,7 +674,7 @@ export function BulkOrdersPage({ add, go, setToast }) {
           <div className="field">
             <label>Spice / Masala</label>
             <select value={schedSku} onChange={(e) => setSchedSku(e.target.value)}>
-              {purchasableProducts.map((p) => (
+              {catalogSource.map((p) => (
                 <option key={p.id} value={p.name}>{p.name}</option>
               ))}
             </select>
@@ -588,17 +722,24 @@ export function FormulationsPage({
   onDuplicateBlend,
   onDeleteBlend,
   onReorderBlend,
+  onUpdateStage,
   goStudio,
 }) {
-  const [statuses, setStatuses] = useState(() =>
-    JSON.parse(localStorage.getItem('blendsy-formulation-statuses') || '{}')
-  );
-  const cycleStatus = (id) => {
+  const [statuses, setStatuses] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem('blendsy-formulation-statuses') || '{}');
+    } catch {
+      return {};
+    }
+  });
+  const cycleStatus = (b) => {
     const order = ['Draft', 'Approved', 'In Production'];
-    const cur = statuses[id] || 'Draft';
-    const next = { ...statuses, [id]: order[(order.indexOf(cur) + 1) % order.length] };
+    const cur = statuses[b.id] || b.status || 'Draft';
+    const nextStage = order[(order.indexOf(cur) + 1) % order.length];
+    const next = { ...statuses, [b.id]: nextStage };
     setStatuses(next);
     localStorage.setItem('blendsy-formulation-statuses', JSON.stringify(next));
+    onUpdateStage?.(b.id, nextStage);
   };
 
   return (
@@ -638,7 +779,7 @@ export function FormulationsPage({
                   <span className="muted tiny">
                     Status: <b>{st}</b> · {totalG} g batch
                   </span>
-                  <button type="button" className="text-link" style={{ fontSize: 11, padding: 0 }} onClick={() => cycleStatus(b.id)}>
+                  <button type="button" className="text-link" style={{ fontSize: 11, padding: 0 }} onClick={() => cycleStatus(b)}>
                     Update stage
                   </button>
                 </div>
@@ -688,12 +829,60 @@ export function FormulationsPage({
   );
 }
 
-export function RequestQuotePage({ form, setForm, rfqs, setRfqs, submitRfq, onAcceptQuoteToCheckout }) {
+export function RequestQuotePage({ form, setForm, rfqs, setRfqs, submitRfq, onAcceptQuoteToCheckout, setToast, user }) {
   const [counterInputs, setCounterInputs] = useState({});
 
-  const acceptQuote = (rfq) => {
+  useEffect(() => {
+    if (!isSupabaseConfigured() || !user?.id) return;
+    let active = true;
+    invokeEdgeFunction('b2b-portal/requests', { method: 'GET' })
+      .then((res) => {
+        if (!active || !Array.isArray(res?.requests)) return;
+        const dbRfqs = res.requests
+          .filter((r) => r.request_type === 'rfq')
+          .map((r) => ({
+            id: r.id,
+            product: r.payload?.product || r.title,
+            quantity: r.payload?.quantity || '25 kg',
+            packaging: r.payload?.packaging || '',
+            delivery: r.payload?.delivery || '',
+            company: r.payload?.company || r.business_name || '',
+            notes: r.payload?.notes || '',
+            quotedUnitPrice: r.quoted_rate != null ? Number(r.quoted_rate) : undefined,
+            counterRate: r.counter_rate != null ? Number(r.counter_rate) : undefined,
+            status: r.payload?.buyerAccepted ? 'Accepted' : (r.status || 'Pending'),
+          }));
+        setRfqs((prev) => {
+          const byId = new Map(dbRfqs.map((r) => [r.id, r]));
+          for (const local of prev || []) {
+            if (String(local.id || '').startsWith('RFQ-') && !byId.has(local.id)) {
+              byId.set(local.id, local);
+            }
+          }
+          const merged = Array.from(byId.values());
+          localStorage.setItem('blendsy-rfqs', JSON.stringify(merged));
+          return merged;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
+
+  const acceptQuote = async (rfq) => {
     const qtyNum = parseInt(rfq.quantity, 10) || 25;
     const agreedUnit = Number(rfq.counterRate) || Number(rfq.quotedUnitPrice) || 520;
+    if (isSupabaseConfigured() && user?.id && String(rfq.id || '').startsWith('B2B-')) {
+      try {
+        await invokeEdgeFunction(`b2b-portal/requests/${encodeURIComponent(rfq.id)}`, {
+          method: 'PATCH',
+          body: { buyerAccepted: true, acceptedAt: new Date().toISOString() },
+        });
+      } catch {
+        // non-blocking; proceed to checkout handoff
+      }
+    }
     const next = rfqs.map((r) =>
       r.id === rfq.id ? { ...r, status: 'Accepted', quotedUnitPrice: agreedUnit } : r
     );
@@ -710,14 +899,32 @@ export function RequestQuotePage({ form, setForm, rfqs, setRfqs, submitRfq, onAc
     }, qtyNum);
   };
 
-  const sendCounterOffer = (rfq) => {
+  const sendCounterOffer = async (rfq) => {
     const val = Number(counterInputs[rfq.id]);
-    if (!Number.isFinite(val) || val < 100) return;
+    if (!Number.isFinite(val) || val < 100) {
+      setToast?.('Enter a valid counteroffer rate (at least ₹100/kg).');
+      return;
+    }
+    let nextStatus = 'Countered';
+    if (isSupabaseConfigured() && user?.id && String(rfq.id || '').startsWith('B2B-')) {
+      try {
+        const res = await invokeEdgeFunction(`b2b-portal/requests/${encodeURIComponent(rfq.id)}/counteroffer`, {
+          method: 'POST',
+          body: { counterRate: val, note: `Buyer proposed ₹${val}/kg` },
+        });
+        if (res?.request?.status) nextStatus = res.request.status;
+      } catch (err) {
+        setToast?.(err?.message || 'Could not submit counteroffer.');
+        return;
+      }
+    }
     const next = rfqs.map((r) =>
-      r.id === rfq.id ? { ...r, counterRate: val, status: 'Counteroffer Sent (Demo)' } : r
+      r.id === rfq.id ? { ...r, counterRate: val, status: nextStatus } : r
     );
     setRfqs(next);
     localStorage.setItem('blendsy-rfqs', JSON.stringify(next));
+    setCounterInputs((prev) => ({ ...prev, [rfq.id]: '' }));
+    setToast?.(`Counteroffer of ₹${val}/kg submitted.`);
   };
 
   const downloadQuoteSummary = (r) => {
@@ -845,7 +1052,9 @@ export function RequestQuotePage({ form, setForm, rfqs, setRfqs, submitRfq, onAc
                   <h3>{r.product}</h3>
                   <span className="muted num-tabular">
                     Quantity: {r.quantity} · Active rate: {money(activeRate)}/kg
-                    {r.counterRate ? ` (Counteroffer from ₹520/kg)` : ' (Quoted demo rate)'}
+                    {r.counterRate
+                      ? ` (Counteroffer from ${money(Number(r.quotedUnitPrice) || 520)}/kg)`
+                      : ' (Quoted demo rate)'}
                   </span>
                 </div>
                 <span className="status">
@@ -897,53 +1106,171 @@ export function RequestQuotePage({ form, setForm, rfqs, setRfqs, submitRfq, onAc
 
 const SAMPLE_STAGES = ['Pending', 'Approved', 'Dispatched', 'Delivered'];
 
-export function SamplesPage({ samples, setSamples, setToast }) {
+export function SamplesPage({ samples, setSamples, setToast, user, liveProducts = [] }) {
+  const catalogSource = liveProducts && liveProducts.length > 0 ? liveProducts : purchasableProducts;
   const [form, setForm] = useState({
-    product: purchasableProducts[0].name,
+    product: catalogSource[0]?.name || purchasableProducts[0].name,
     qty: '250 g',
     pin: '',
-    email: '',
+    email: user?.email || '',
     notes: '',
   });
+  const [submitting, setSubmitting] = useState(false);
 
-  const submitSample = () => {
+  useEffect(() => {
+    if (user?.email && !form.email) {
+      setForm((prev) => ({ ...prev, email: user.email }));
+    }
+  }, [user?.email, form.email]);
+
+  useEffect(() => {
+    if (catalogSource.length > 0 && !catalogSource.some((p) => p.name === form.product)) {
+      setForm((prev) => ({ ...prev, product: catalogSource[0].name }));
+    }
+  }, [catalogSource, form.product]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured() || !user?.id) return;
+    let active = true;
+    invokeEdgeFunction('b2b-portal/requests', { method: 'GET' })
+      .then((res) => {
+        if (!active || !Array.isArray(res?.requests)) return;
+        const dbSamples = res.requests
+          .filter((r) => r.request_type === 'sample')
+          .map((r) => {
+            const st = r.payload?.simulatedStage || r.status || 'Pending';
+            const idx =
+              r.payload?.stageIdx !== undefined
+                ? Math.max(0, Math.min(SAMPLE_STAGES.length - 1, Number(r.payload.stageIdx) || 0))
+                : Math.max(0, SAMPLE_STAGES.indexOf(st));
+            return {
+              id: r.id,
+              product: r.payload?.product || r.title,
+              qty: r.payload?.qty || '250 g',
+              pin: r.payload?.pin || r.shipping_destination || '',
+              email: r.payload?.email || r.contact_email || '',
+              notes: r.payload?.notes || '',
+              feedback: r.payload?.feedback || '',
+              stageIdx: idx,
+              status: SAMPLE_STAGES[idx] || st,
+            };
+          });
+        setSamples((prev) => {
+          const byId = new Map(dbSamples.map((s) => [s.id, s]));
+          for (const local of prev || []) {
+            if (String(local.id || '').startsWith('SMP-') && !byId.has(local.id)) {
+              byId.set(local.id, local);
+            }
+          }
+          const merged = Array.from(byId.values());
+          localStorage.setItem('blendsy-samples', JSON.stringify(merged));
+          return merged;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
+
+  const submitSample = async () => {
     if (!form.product.trim() || !form.email.trim()) {
       setToast('Enter a product and contact email to request a sample.');
       return;
     }
-    const next = [
-      {
-        id: 'SMP-' + Date.now().toString().slice(-5),
-        ...form,
-        stageIdx: 0,
-        status: SAMPLE_STAGES[0],
-      },
-      ...samples,
-    ];
-    setSamples(next);
-    localStorage.setItem('blendsy-samples', JSON.stringify(next));
-    setToast('Sample request submitted.');
+    setSubmitting(true);
+    let entry = {
+      id: 'SMP-' + Date.now().toString().slice(-5),
+      ...form,
+      stageIdx: 0,
+      status: SAMPLE_STAGES[0],
+    };
+    try {
+      if (isSupabaseConfigured() && user?.id) {
+        const res = await invokeEdgeFunction('b2b-portal/requests', {
+          method: 'POST',
+          body: {
+            requestType: 'sample',
+            title: `${form.product} (${form.qty})`,
+            shippingDestination: form.pin || '',
+            payload: {
+              product: form.product,
+              qty: form.qty,
+              pin: form.pin,
+              email: form.email.trim(),
+              notes: form.notes,
+            },
+          },
+        });
+        if (res?.request?.id) {
+          entry = { ...entry, id: res.request.id, status: res.request.status || 'Pending' };
+        }
+      }
+      const next = [entry, ...samples];
+      setSamples(next);
+      localStorage.setItem('blendsy-samples', JSON.stringify(next));
+      setForm((prev) => ({ ...prev, pin: '', notes: '' }));
+      setToast('Sample request submitted.');
+    } catch (err) {
+      setToast(err?.message || 'Could not submit sample request.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const [feedbackDraft, setFeedbackDraft] = useState({});
 
-  const saveSampleFeedback = (id) => {
-    const text = (feedbackDraft[id] || '').trim();
-    if (!text) return;
+  const saveSampleFeedback = async (id) => {
+    const text = (feedbackDraft[id] ?? '').trim();
+    if (!text) {
+      setToast('Enter evaluation feedback before saving.');
+      return;
+    }
+    const target = samples.find((s) => s.id === id);
     const next = samples.map((s) => (s.id === id ? { ...s, feedback: text } : s));
     setSamples(next);
     localStorage.setItem('blendsy-samples', JSON.stringify(next));
     setToast('Sample evaluation feedback saved.');
+    if (isSupabaseConfigured() && user?.id && String(id || '').startsWith('B2B-')) {
+      try {
+        await invokeEdgeFunction(`b2b-portal/requests/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: {
+            feedback: text,
+            ...(target?.status ? { simulatedStage: target.status, stageIdx: target.stageIdx || 0 } : {}),
+          },
+        });
+      } catch {
+        // non-blocking
+      }
+    }
   };
 
-  const advanceSample = (id) => {
-    const next = samples.map((s) => {
-      if (s.id !== id) return s;
-      const ni = Math.min(SAMPLE_STAGES.length - 1, (s.stageIdx || 0) + 1);
-      return { ...s, stageIdx: ni, status: SAMPLE_STAGES[ni] };
-    });
+  const advanceSample = async (id) => {
+    const target = samples.find((s) => s.id === id);
+    if (!target) return;
+    const ni = Math.min(SAMPLE_STAGES.length - 1, (target.stageIdx || 0) + 1);
+    const nextStatus = SAMPLE_STAGES[ni];
+    const currentFeedback = (feedbackDraft[id] ?? target.feedback ?? '').trim();
+    const next = samples.map((s) =>
+      s.id === id ? { ...s, stageIdx: ni, status: nextStatus } : s
+    );
     setSamples(next);
     localStorage.setItem('blendsy-samples', JSON.stringify(next));
+    if (isSupabaseConfigured() && user?.id && String(id || '').startsWith('B2B-')) {
+      try {
+        await invokeEdgeFunction(`b2b-portal/requests/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: {
+            simulatedStage: nextStatus,
+            stageIdx: ni,
+            ...(currentFeedback ? { feedback: currentFeedback } : {}),
+          },
+        });
+      } catch {
+        // non-blocking
+      }
+    }
   };
 
   return (
@@ -961,7 +1288,7 @@ export function SamplesPage({ samples, setSamples, setToast }) {
               value={form.product}
               onChange={(e) => setForm({ ...form, product: e.target.value })}
             >
-              {purchasableProducts.map((p) => (
+              {catalogSource.map((p) => (
                 <option key={p.id} value={p.name}>
                   {p.name}
                 </option>
@@ -995,8 +1322,8 @@ export function SamplesPage({ samples, setSamples, setToast }) {
             />
           </div>
         </div>
-        <button type="button" className="btn primary" onClick={submitSample}>
-          Submit sample request <ArrowRight size={16} />
+        <button type="button" className="btn primary" disabled={submitting} onClick={submitSample}>
+          {submitting ? 'Submitting...' : 'Submit sample request'} <ArrowRight size={16} />
         </button>
       </div>
       {samples.length > 0 && (
@@ -1050,9 +1377,10 @@ export function SamplesPage({ samples, setSamples, setToast }) {
   );
 }
 
-export function PrivateLabelPage({ setToast }) {
+export function PrivateLabelPage({ setToast, user, liveProducts = [] }) {
+  const catalogSource = liveProducts && liveProducts.length > 0 ? liveProducts : purchasableProducts;
   const [brandName, setBrandName] = useState('HOUSE MASALA');
-  const [product, setProduct] = useState(purchasableProducts[2].name);
+  const [product, setProduct] = useState(() => catalogSource[2]?.name || catalogSource[0]?.name || 'Garam Masala');
   const [packaging, setPackaging] = useState('Glass Jar');
   const [packSize, setPackSize] = useState('100 g');
   const [finish, setFinish] = useState('Matte Kraft');
@@ -1060,38 +1388,116 @@ export function PrivateLabelPage({ setToast }) {
   const [qty, setQty] = useState('500 units');
   const [notes, setNotes] = useState('');
   const [artwork, setArtwork] = useState('');
-  const [enquiries, setEnquiries] = useState(() =>
-    JSON.parse(localStorage.getItem('blendsy-private-label') || '[]')
-  );
+  const [submitting, setSubmitting] = useState(false);
+  const [enquiries, setEnquiries] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem('blendsy-private-label') || '[]');
+    } catch {
+      return [];
+    }
+  });
 
-  const handleArtwork = (e) => {
+  useEffect(() => {
+    if (!isSupabaseConfigured() || !user?.id) return;
+    let active = true;
+    invokeEdgeFunction('b2b-portal/requests', { method: 'GET' })
+      .then((res) => {
+        if (!active || !Array.isArray(res?.requests)) return;
+        const dbPl = res.requests
+          .filter((r) => r.request_type === 'private_label')
+          .map((r) => ({
+            id: r.id,
+            brandName: r.payload?.brandName || r.title,
+            product: r.payload?.product || '',
+            packaging: r.payload?.packaging || 'Glass Jar',
+            packSize: r.payload?.packSize || '100 g',
+            finish: r.payload?.finish || 'Matte Kraft',
+            qty: r.payload?.qty || '500 units',
+            notes: r.payload?.notes || '',
+            artworkUrl: r.payload?.artworkUrl || '',
+            status: r.status || 'Pending',
+          }));
+        setEnquiries(dbPl);
+        localStorage.setItem('blendsy-private-label', JSON.stringify(dbPl));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
+
+  const handleArtwork = async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
+    if (isSupabaseConfigured() && user?.id) {
+      try {
+        const uploaded = await uploadUserDocument(f, { userId: user.id, docType: 'private-label-artwork' });
+        if (uploaded?.url) {
+          setArtwork(uploaded.url);
+          setToast('Label artwork uploaded.');
+          return;
+        }
+      } catch {
+        // Fallback to local preview if bucket rejects MIME
+      }
+    }
     const r = new FileReader();
     r.onload = () => typeof r.result === 'string' && setArtwork(r.result);
     r.readAsDataURL(f);
   };
 
-  const submitEnquiry = () => {
+  const submitEnquiry = async () => {
     if (!brandName.trim()) {
       setToast('Enter your brand name.');
       return;
     }
-    const next = [
-      {
-        id: 'PL-' + Date.now().toString().slice(-5),
-        brandName: brandName.trim(),
-        product,
-        packaging,
-        packSize,
-        qty,
-        status: 'Enquiry Received (Demo)',
-      },
-      ...enquiries,
-    ];
-    setEnquiries(next);
-    localStorage.setItem('blendsy-private-label', JSON.stringify(next));
-    setToast('Private-label enquiry submitted.');
+    setSubmitting(true);
+    let entry = {
+      id: 'PL-' + Date.now().toString().slice(-5),
+      brandName: brandName.trim(),
+      product,
+      packaging,
+      packSize,
+      finish,
+      qty,
+      notes: notes.trim(),
+      artworkUrl: artwork && artwork.length <= 2048 ? artwork : '',
+      status: 'Pending',
+    };
+    try {
+      if (isSupabaseConfigured() && user?.id) {
+        const res = await invokeEdgeFunction('b2b-portal/requests', {
+          method: 'POST',
+          body: {
+            requestType: 'private_label',
+            title: `${entry.brandName} · ${entry.product}`,
+            payload: {
+              brandName: entry.brandName,
+              product: entry.product,
+              packaging: entry.packaging,
+              packSize: entry.packSize,
+              finish: entry.finish,
+              accentColor,
+              qty: entry.qty,
+              notes: entry.notes,
+              artworkUrl: entry.artworkUrl,
+            },
+          },
+        });
+        if (res?.request?.id) {
+          entry = { ...entry, id: res.request.id, status: res.request.status || 'Pending' };
+        }
+      }
+      const next = [entry, ...enquiries];
+      setEnquiries(next);
+      localStorage.setItem('blendsy-private-label', JSON.stringify(next));
+      setNotes('');
+      setToast('Private-label enquiry submitted.');
+    } catch (err) {
+      setToast(err?.message || 'Could not submit private-label enquiry.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -1141,7 +1547,7 @@ export function PrivateLabelPage({ setToast }) {
             <div className="field">
               <label>Spice / Masala</label>
               <select value={product} onChange={(e) => setProduct(e.target.value)}>
-                {purchasableProducts.map((p) => (
+                {catalogSource.map((p) => (
                   <option key={p.id} value={p.name}>
                     {p.name}
                   </option>
@@ -1189,8 +1595,8 @@ export function PrivateLabelPage({ setToast }) {
               />
             </div>
           </div>
-          <button type="button" className="btn primary" onClick={submitEnquiry}>
-            Submit private-label enquiry <ArrowRight size={16} />
+          <button type="button" className="btn primary" disabled={submitting} onClick={submitEnquiry}>
+            {submitting ? 'Submitting...' : 'Submit private-label enquiry'} <ArrowRight size={16} />
           </button>
         </div>
       </div>
@@ -1216,28 +1622,57 @@ export function PrivateLabelPage({ setToast }) {
   );
 }
 
-export function InventoryPage({ inventory, setInventory, add, setToast }) {
+export function InventoryPage({ inventory, setInventory, add, setToast, liveProducts = [], user }) {
+  const catalogSource = liveProducts && liveProducts.length > 0 ? liveProducts : purchasableProducts;
   const [search, setSearch] = useState('');
   const [cat, setCat] = useState('All');
   const [warehouse, setWarehouse] = useState('Main Warehouse');
-  const [history, setHistory] = useState(() =>
-    JSON.parse(localStorage.getItem('blendsy-inventory-history') || '[]')
-  );
+  const [history, setHistory] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem('blendsy-inventory-history') || '[]');
+    } catch {
+      return [];
+    }
+  });
+  const dirtyRef = React.useRef(false);
+  const saveTimerRef = React.useRef(null);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured() || !user?.id) return;
+    let active = true;
+    invokeEdgeFunction('b2b-portal/inventory-plan', { method: 'GET' })
+      .then((res) => {
+        if (!active || dirtyRef.current) return;
+        if (Array.isArray(res?.inventory) && res.inventory.length > 0) {
+          setInventory(res.inventory);
+          localStorage.setItem('blendsy-inventory', JSON.stringify(res.inventory));
+        }
+        if (Array.isArray(res?.history) && res.history.length > 0) {
+          setHistory(res.history);
+          localStorage.setItem('blendsy-inventory-history', JSON.stringify(res.history));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    };
+  }, [user?.id]);
 
   const categories = useMemo(
-    () => ['All', ...new Set(purchasableProducts.map((p) => p.kind))],
-    []
+    () => ['All', ...new Set(catalogSource.map((p) => p.kind))],
+    [catalogSource]
   );
 
   const enriched = useMemo(() => {
-    return purchasableProducts
+    return catalogSource
       .map((p) => {
-        const rec = inventory.find((r) => r.id === p.id);
+        const rec = inventory.find((r) => String(r.id) === String(p.id));
         return {
           ...p,
-          available: rec?.available ?? '',
+          available: rec && rec.available !== undefined ? rec.available : (p.stockQty ?? ''),
           reserved: rec?.reserved ?? '',
-          reorderAt: rec?.reorderAt ?? 5,
+          reorderAt: rec?.reorderAt ?? p.minStockLevel ?? 5,
         };
       })
       .filter(
@@ -1245,28 +1680,40 @@ export function InventoryPage({ inventory, setInventory, add, setToast }) {
           (cat === 'All' || p.kind === cat) &&
           `${p.name} ${p.kind}`.toLowerCase().includes(search.toLowerCase())
       );
-  }, [cat, inventory, search]);
+  }, [cat, inventory, search, catalogSource]);
 
-  const updateStock = (id, field, value) => {
-    const exists = inventory.some((r) => r.id === id);
-    const prod = purchasableProducts.find((p) => p.id === id);
+  const updateStock = (id, field, rawValue) => {
+    const value = rawValue === '' ? '' : String(Math.max(0, Number(rawValue) || 0));
+    dirtyRef.current = true;
+    const exists = inventory.some((r) => String(r.id) === String(id));
+    const prod = catalogSource.find((p) => String(p.id) === String(id));
     const next = exists
-      ? inventory.map((row) => (row.id === id ? { ...row, [field]: value } : row))
-      : [...inventory, { id, name: prod?.name || '', available: '', reserved: '', reorderAt: 5, [field]: value }];
+      ? inventory.map((row) => (String(row.id) === String(id) ? { ...row, [field]: value } : row))
+      : [...inventory, { id, name: prod?.name || '', available: '', reserved: '', reorderAt: prod?.minStockLevel ?? 5, [field]: value }];
     setInventory(next);
     localStorage.setItem('blendsy-inventory', JSON.stringify(next));
     const log = [
       {
-        id: 'LOG-' + Date.now().toString().slice(-4),
+        id: `LOG-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         item: prod?.name || `SKU #${id}`,
         warehouse,
-        value: `${value || '0'} kg`,
+        value: `${value === '' ? '0' : value} kg`,
         time: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
       },
       ...history,
     ].slice(0, 12);
     setHistory(log);
     localStorage.setItem('blendsy-inventory-history', JSON.stringify(log));
+
+    if (isSupabaseConfigured() && user?.id) {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = setTimeout(() => {
+        invokeEdgeFunction('b2b-portal/inventory-plan', {
+          method: 'PUT',
+          body: { inventory: next, history: log },
+        }).catch(() => {});
+      }, 350);
+    }
   };
 
   return (
@@ -1329,11 +1776,14 @@ export function InventoryPage({ inventory, setInventory, add, setToast }) {
           <b>Status</b>
           <b />
         </div>
-        {enriched.map((row) => {
+        {enriched.map((row, idx) => {
           const avail = row.available === '' ? null : Number(row.available);
           const low = avail !== null && avail <= Number(row.reorderAt || 5);
           const moq = getMoqKg(row);
           const rate = getBulkRatePerKg(row);
+          const batchLabel = row.sku
+            ? row.sku
+            : `BL-${2600 + (Number.isFinite(Number(row.id)) ? Number(row.id) : idx + 1)}`;
           return (
             <div className="table-row" key={row.id}>
               <div className="table-product">
@@ -1341,7 +1791,7 @@ export function InventoryPage({ inventory, setInventory, add, setToast }) {
                 <div>
                   <b>{row.name}</b>
                   <span className="muted tiny" style={{ display: 'block' }}>
-                    {row.kind} · Batch BL-{2600 + row.id} · Exp Nov 2027
+                    {row.kind} · Batch {batchLabel} · Exp Nov 2027
                   </span>
                 </div>
               </div>
@@ -1401,18 +1851,65 @@ export function InventoryPage({ inventory, setInventory, add, setToast }) {
 
 export function B2BOrdersPage({ orders, go, onReorder, setToast }) {
   const [payFilter, setPayFilter] = useState('All');
-  const totalBilled = orders.reduce((s, o) => s + (Number(o.total) || 0), 0);
-  const outstanding = orders
-    .filter((o) => o.paymentState === 'To Pay')
+  const isCancelledOrder = (o) =>
+    Boolean(o.cancelled) || /cancel|fail|refund/i.test(String(o.paymentStatus || o.status || ''));
+  const isPendingPayment = (o) =>
+    !isCancelledOrder(o) &&
+    (o.paymentState === 'To Pay' || /pending|to pay|unpaid|cod_pending/i.test(String(o.paymentStatus || '')));
+  const isPaidOrder = (o) => !isCancelledOrder(o) && !isPendingPayment(o);
+
+  const activeOrders = orders.filter((o) => !isCancelledOrder(o));
+  const totalBilled = activeOrders.reduce((s, o) => s + (Number(o.total) || 0), 0);
+  const outstanding = activeOrders
+    .filter(isPendingPayment)
     .reduce((s, o) => s + (Number(o.total) || 0), 0);
   const paidTotal = Math.max(0, totalBilled - outstanding);
   const filtered = orders.filter((o) =>
     payFilter === 'All'
       ? true
       : payFilter === 'Pending'
-      ? o.paymentState === 'To Pay'
-      : o.paymentState !== 'To Pay'
+      ? isPendingPayment(o)
+      : isPaidOrder(o)
   );
+
+  const downloadB2bInvoice = async (order) => {
+    const invoicePath = order.invoice_storage_path || order.invoiceStoragePath || '';
+    if (invoicePath && isSupabaseConfigured()) {
+      try {
+        const signed = await getInvoiceSignedUrl(invoicePath, 3600);
+        if (signed) {
+          window.open(signed, '_blank', 'noopener,noreferrer');
+          setToast(`GST Invoice ${order.id} opened.`);
+          return;
+        }
+      } catch {
+        // Fallback to generated summary file
+      }
+    }
+    const items = Array.isArray(order.items) ? order.items : [];
+    const lines = [
+      'BLENDSY B2B — TAX INVOICE SUMMARY',
+      `Order ID: ${order.id}`,
+      `Date: ${order.date}`,
+      `Payment Method: ${order.paymentMethod || 'B2B Invoice'}`,
+      `Status: ${order.paymentStatus || order.status || 'Confirmed'}`,
+      '----------------------------------------',
+      ...items.map(
+        (it) =>
+          `${it.name} x ${it.qty} (${it.unit || '1 kg'}) — ${money((Number(it.price) || 0) * (Number(it.qty) || 1))}`
+      ),
+      '----------------------------------------',
+      `Total: ${money(order.total || 0)}`,
+    ].join('\n');
+    const blob = new Blob([lines], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `blendsy-b2b-invoice-${order.id}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setToast(`GST Invoice ${order.id} downloaded.`);
+  };
 
   return (
     <>
@@ -1445,7 +1942,7 @@ export function B2BOrdersPage({ orders, go, onReorder, setToast }) {
             <div>
               <span className="eyebrow num-tabular">{o.id}</span>
               <h3>
-                {o.items.length} line items ·{' '}
+                {(o.items || []).length} line items ·{' '}
                 {o.unpricedCount > 0 ? 'Pending quotation' : money(o.total)}
               </h3>
               <span className="muted num-tabular">
@@ -1462,7 +1959,7 @@ export function B2BOrdersPage({ orders, go, onReorder, setToast }) {
               <button
                 type="button"
                 className="text-link"
-                onClick={() => setToast(`GST Invoice ${o.id} downloaded (demo).`)}
+                onClick={() => downloadB2bInvoice(o)}
               >
                 Invoice <Download size={15} />
               </button>
@@ -1481,35 +1978,130 @@ export function B2BOrdersPage({ orders, go, onReorder, setToast }) {
   );
 }
 
-export function BusinessProfilePage({ business, setBusiness, setToast }) {
-  const [docs, setDocs] = useState(() =>
-    JSON.parse(localStorage.getItem('blendsy-b2b-docs') || '[]')
-  );
-  const [team, setTeam] = useState(() =>
-    JSON.parse(
-      localStorage.getItem('blendsy-b2b-team') ||
-        JSON.stringify([{ id: 'tm-1', name: business.contact || 'Primary Buyer', role: 'Procurement Lead', email: business.email || 'buyer@business.com' }])
-    )
-  );
+export function BusinessProfilePage({ business, setBusiness, setToast, user }) {
+  const [docs, setDocs] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem('blendsy-b2b-docs') || '[]');
+    } catch {
+      return [];
+    }
+  });
+  const [team, setTeam] = useState(() => {
+    try {
+      return JSON.parse(
+        localStorage.getItem('blendsy-b2b-team') ||
+          JSON.stringify([{ id: 'tm-1', name: business.contact || 'Primary Buyer', role: 'Procurement Lead', email: business.email || 'buyer@business.com' }])
+      );
+    } catch {
+      return [{ id: 'tm-1', name: business.contact || 'Primary Buyer', role: 'Procurement Lead', email: business.email || 'buyer@business.com' }];
+    }
+  });
+  const [kycStatus, setKycStatus] = useState('');
+  const [saving, setSaving] = useState(false);
   const [memberName, setMemberName] = useState('');
   const [memberRole, setMemberRole] = useState('Operations Buyer');
 
-  const uploadDoc = (docType, e) => {
-    const f = e.target.files?.[0];
-    if (!f) return;
-    const next = [{ id: 'DOC-' + Date.now().toString().slice(-4), type: docType, fileName: f.name, status: 'Uploaded (Pending Backend Verification)' }, ...docs];
-    setDocs(next);
-    localStorage.setItem('blendsy-b2b-docs', JSON.stringify(next));
-    setToast(`${docType} attached locally.`);
+  useEffect(() => {
+    if (!isSupabaseConfigured() || !user?.id) return;
+    let active = true;
+    invokeEdgeFunction('b2b-portal/profile', { method: 'GET' })
+      .then((res) => {
+        if (!active || !res?.business) return;
+        const b = res.business;
+        const hydrated = {
+          name: b.company_name || '',
+          type: b.business_type || '',
+          contact: b.contact_name || '',
+          email: b.email || user.email || '',
+          phone: b.phone || '',
+          gstin: b.gstin || '',
+          fssai: b.fssai || '',
+          address: b.address || '',
+        };
+        setBusiness(hydrated);
+        localStorage.setItem('blendsy-business', JSON.stringify(hydrated));
+        setKycStatus(b.kyc_status || 'pending');
+        if (Array.isArray(b.docs)) {
+          setDocs(b.docs);
+          localStorage.setItem('blendsy-b2b-docs', JSON.stringify(b.docs));
+        }
+        if (Array.isArray(b.team_members) && b.team_members.length > 0) {
+          setTeam(b.team_members);
+          localStorage.setItem('blendsy-b2b-team', JSON.stringify(b.team_members));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
+
+  const persistBusinessToBackend = async (nextBusiness, nextDocs = docs, nextTeam = team, toastMsg = 'Business profile saved.') => {
+    localStorage.setItem('blendsy-business', JSON.stringify(nextBusiness));
+    localStorage.setItem('blendsy-b2b-docs', JSON.stringify(nextDocs));
+    localStorage.setItem('blendsy-b2b-team', JSON.stringify(nextTeam));
+    if (isSupabaseConfigured() && user?.id) {
+      setSaving(true);
+      try {
+        const res = await invokeEdgeFunction('b2b-portal/profile', {
+          method: 'PATCH',
+          body: {
+            companyName: nextBusiness.name,
+            businessType: nextBusiness.type,
+            contactName: nextBusiness.contact,
+            email: nextBusiness.email || user.email,
+            phone: nextBusiness.phone,
+            gstin: nextBusiness.gstin,
+            fssai: nextBusiness.fssai || '',
+            address: nextBusiness.address || '',
+            docs: nextDocs,
+            teamMembers: nextTeam,
+          },
+        });
+        if (res?.business?.kyc_status) setKycStatus(res.business.kyc_status);
+        setToast(toastMsg);
+      } catch (err) {
+        setToast(err?.message || 'Could not save business profile to server.');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+    setToast(toastMsg);
   };
 
-  const addMember = () => {
+  const uploadDoc = async (docType, e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    let uploadedUrl = '';
+    if (isSupabaseConfigured() && user?.id) {
+      try {
+        const res = await uploadUserDocument(f, { userId: user.id, docType });
+        uploadedUrl = res?.url || '';
+      } catch {
+        // Store document metadata even if storage upload is restricted
+      }
+    }
+    const next = [
+      {
+        id: 'DOC-' + Date.now().toString().slice(-4),
+        type: docType,
+        fileName: f.name,
+        url: uploadedUrl,
+        status: uploadedUrl ? 'Uploaded · Pending KYC Review' : 'Attached · Pending KYC Review',
+      },
+      ...docs,
+    ];
+    setDocs(next);
+    await persistBusinessToBackend(business, next, team, `${docType} saved to business profile.`);
+  };
+
+  const addMember = async () => {
     if (!memberName.trim()) return;
     const next = [...team, { id: 'tm-' + Date.now(), name: memberName.trim(), role: memberRole, email: '' }];
     setTeam(next);
-    localStorage.setItem('blendsy-b2b-team', JSON.stringify(next));
     setMemberName('');
-    setToast('Team member added.');
+    await persistBusinessToBackend(business, docs, next, 'Team member added.');
   };
 
   return (
@@ -1522,8 +2114,15 @@ export function BusinessProfilePage({ business, setBusiness, setToast }) {
       <div className="inventory-note" style={{ marginBottom: 18 }}>
         <Building2 size={20} />
         <div>
-          <b>Verification Status: {business.gstin ? 'GSTIN Entered — Pending Backend KYC Review' : 'Unverified Sandbox Account'}</b>
-          <p>Upload FSSAI / GST registration documents below. Automated verification activates once backend KYC is connected.</p>
+          <b>
+            Verification Status:{' '}
+            {kycStatus === 'approved'
+              ? 'Verified B2B Account'
+              : business.gstin
+                ? 'GSTIN Entered — Pending KYC Review'
+                : 'Business Profile Active (KYC Pending)'}
+          </b>
+          <p>Upload FSSAI / GST registration documents below to complete B2B KYC verification.</p>
         </div>
       </div>
       <div className="form-card">
@@ -1575,12 +2174,10 @@ export function BusinessProfilePage({ business, setBusiness, setToast }) {
         <button
           type="button"
           className="btn primary"
-          onClick={() => {
-            localStorage.setItem('blendsy-business', JSON.stringify(business));
-            setToast('Business profile saved locally');
-          }}
+          disabled={saving}
+          onClick={() => persistBusinessToBackend(business, docs, team, 'Business profile saved.')}
         >
-          Save business profile <Check size={16} />
+          {saving ? 'Saving...' : 'Save business profile'} <Check size={16} />
         </button>
       </div>
 

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowRight, BookOpen, ChefHat, Film, Plus, ShoppingBag, Sparkles, X } from 'lucide-react';
-import { money } from '../data/catalog';
+import { editorialStories as staticEditorialStories, money } from '../data/catalog';
+import { isSupabaseConfigured, supabase } from '../services/supabaseClient';
 
 const CATEGORIES = [
   'All',
@@ -13,19 +14,103 @@ const CATEGORIES = [
   'Seasonal Collections',
 ];
 
-export function EditorialLookbookSection({ onOpenProduct, add, setToast }) {
+export function EditorialLookbookSection({ onOpenProduct, add, setToast, liveProducts = [] }) {
   const [stories, setStories] = useState([]);
   const [activeCat, setActiveCat] = useState('All');
   const [selectedStory, setSelectedStory] = useState(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    fetch('/api/editorial')
-      .then((r) => r.json())
-      .then((d) => setStories(d.stories || []))
-      .catch(() => {})
-      .finally(() => setLoading(false));
-  }, []);
+    let active = true;
+    const resolveRelated = (idsOrProducts) => {
+      if (!Array.isArray(idsOrProducts)) return [];
+      return idsOrProducts
+        .map((item) => {
+          if (item && typeof item === 'object') {
+            const live = liveProducts.find(
+              (lp) => String(lp.id) === String(item.id) || lp.name.toLowerCase() === String(item.name || '').toLowerCase()
+            );
+            return live || item;
+          }
+          return liveProducts.find((lp) => String(lp.id) === String(item)) || null;
+        })
+        .filter(Boolean);
+    };
+
+    const load = async () => {
+      if (isSupabaseConfigured() && supabase) {
+        try {
+          const { data, error } = await supabase
+            .from('editorial_stories')
+            .select('*')
+            .eq('status', 'published')
+            .order('created_at', { ascending: false })
+            .limit(24);
+          if (!error && Array.isArray(data) && data.length > 0) {
+            if (!active) return;
+            setStories(
+              data.map((row) => ({
+                id: row.id,
+                slug: row.slug || String(row.id),
+                category: row.category || 'Spice Stories',
+                title: row.title,
+                intro: row.intro || row.excerpt || '',
+                body: row.body || row.content || '',
+                coverImage: row.cover_image_url || row.cover_image || '/products/garam masala.png',
+                featuredIngredients: Array.isArray(row.featured_ingredients) ? row.featured_ingredients : [],
+                collectionCta: row.collection_cta || 'Shop This Collection',
+                relatedProducts: resolveRelated(row.related_product_ids || row.related_products),
+              }))
+            );
+            setLoading(false);
+            return;
+          }
+        } catch {
+          // Fall through to local API / static fallback
+        }
+      }
+      try {
+        const res = await fetch('/api/editorial');
+        if (res.ok) {
+          const d = await res.json();
+          if (active && Array.isArray(d?.stories) && d.stories.length > 0) {
+            setStories(
+              d.stories.map((s) => ({
+                ...s,
+                relatedProducts: resolveRelated(s.relatedProducts),
+              }))
+            );
+            setLoading(false);
+            return;
+          }
+        }
+      } catch {
+        // Fallback below
+      }
+      if (active) {
+        setStories(
+          (staticEditorialStories || []).map((s, idx) => ({
+            id: s.id || `ed-${idx + 1}`,
+            slug: s.slug || `story-${idx + 1}`,
+            category: s.category || 'Spice Stories',
+            title: s.title,
+            intro: s.summary || s.intro || '',
+            body: s.body || s.summary || '',
+            coverImage: s.image || '/products/garam masala.png',
+            featuredIngredients: s.ingredients || [],
+            collectionCta: 'Shop This Collection',
+            relatedProducts: resolveRelated(s.productIds || []),
+          }))
+        );
+        setLoading(false);
+      }
+    };
+
+    load();
+    return () => {
+      active = false;
+    };
+  }, [liveProducts]);
 
   const visible = stories.filter((s) => activeCat === 'All' || s.category === activeCat);
 

@@ -13,3 +13,16 @@ server/data/*.db-wal
 /blob-report/
 /playwright/.cache/
 /playwright/.auth/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*service-account*.json
+
+# Local SQLite & Build Artifacts
+server/data/*.sqlite
+server/data/*.sqlite-*
+dist/
+supabase/.temp/

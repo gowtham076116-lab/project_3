@@ -18,7 +18,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { adminFetch, fmtDate } from './adminApi';
+import { adminFetch, buildUserAvatarPath, extractFileExtension, fmtDate, uploadAdminFile } from './adminApi';
 
 const DEFAULT_MODULES = [
   { key: 'dashboard', label: 'Dashboard', group: 'Overview' },
@@ -271,20 +271,18 @@ export function AdminStaffManagement({ toast, currentAdmin }) {
 
   const handleAvatarUpload = async (file) => {
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        const res = await adminFetch('/api/admin/upload', {
-          method: 'POST',
-          body: { dataUrl: reader.result },
-        });
-        setStaffModal((prev) => ({ ...prev, form: { ...prev.form, avatar: res.url } }));
-        toast?.('Profile image uploaded.');
-      } catch (err) {
-        toast?.(err.message || 'Image upload failed.');
-      }
-    };
-    reader.readAsDataURL(file);
+    try {
+      const userKey = staffModal.form.employeeId || staffModal.form.email || 'staff';
+      const res = await uploadAdminFile(file, {
+        bucket: 'product-images',
+        folder: 'staff',
+        path: buildUserAvatarPath(userKey, extractFileExtension(file, 'png')),
+      });
+      setStaffModal((prev) => ({ ...prev, form: { ...prev.form, avatar: res.url } }));
+      toast?.('Profile image uploaded.');
+    } catch (err) {
+      toast?.(err.message || 'Image upload failed.');
+    }
   };
 
   const saveStaff = async (e) => {

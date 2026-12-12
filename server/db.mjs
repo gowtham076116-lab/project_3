@@ -777,7 +777,7 @@ function seedInitialData(db) {
   // 1. Seed default super-admin from environment variables (no public admin registration)
   const adminCount = db.prepare('SELECT COUNT(*) as c FROM admin_users').get().c;
   if (adminCount === 0) {
-    const email = (process.env.BLENDSY_ADMIN_EMAIL || 'admin@blendsy.in').trim().toLowerCase();
+    const email = (process.env.BLENDSY_ADMIN_EMAIL || 'connect.blendsy@gmail.com').trim().toLowerCase();
     const password = process.env.BLENDSY_ADMIN_PASSWORD || 'BlendsyAdmin@2026';
     db.prepare(
       'INSERT INTO admin_users (name, email, password_hash, role, active, created_at) VALUES (?, ?, ?, ?, 1, ?)'

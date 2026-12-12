@@ -79,7 +79,7 @@ export function AdminEditorialCms({ setToast }) {
   const handleCoverUpload = async (file) => {
     if (!file) return;
     try {
-      const res = await uploadAdminFile(file);
+      const res = await uploadAdminFile(file, { bucket: 'product-images', folder: 'editorial' });
       setModal((m) => ({ ...m, form: { ...m.form, coverImage: res.url } }));
       setToast?.('Cover image uploaded.');
     } catch (e) {

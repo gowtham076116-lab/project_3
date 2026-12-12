@@ -1,5 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import blendsyHeaderMark from './assets/blendsy-header-mark.png?inline';
+import { triggerSheetsSync } from './services/sheetsSyncService';
+import { launchLiveRazorpayCheckout } from './services/razorpayService';
+import {
+  createSupabaseOrder,
+  fetchSupabaseCustomerOrders,
+  hydrateSupabaseSession,
+  invokeEdgeFunction,
+  isSupabaseConfigured,
+  signOutSupabaseWithSync,
+  supabase,
+} from './services/supabaseClient';
 import {
   Archive,
   ArrowLeft,
@@ -85,7 +97,6 @@ import {
   QualityTraceabilityPage,
 } from './components/B2BNewPages';
 import { AuthScreen, ExperienceSwitcherModal } from './components/AuthAndOnboarding';
-import { BlendsyDemoLogin } from './components/BlendsyDemoLogin';
 import { MyCardPage } from './components/MyCardPage';
 import { MyPantryPage } from './components/MyPantryPage';
 import {
@@ -180,9 +191,21 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
   const [creatorBlends, setCreatorBlends] = useState(() =>
     safeParse('blendsy-creator-blends', initialCreatorBlends)
   );
-  const [registeredCreator, setRegisteredCreator] = useState(() =>
-    safeParse('blendsy-my-creator-profile', null)
-  );
+  const [registeredCreator, setRegisteredCreator] = useState(() => {
+    if (initialSession?.user?.isVerifiedCreator && initialSession?.user?.creatorProfile) {
+      return initialSession.user.creatorProfile;
+    }
+    if (initialSession?.user && !initialSession.user.isVerifiedCreator) {
+      return null;
+    }
+    const cached = safeParse('blendsy-my-creator-profile', null);
+    const activeEmail = String(initialSession?.user?.email || '').trim().toLowerCase();
+    const cachedEmail = String(cached?.email || '').trim().toLowerCase();
+    if (cached && activeEmail && cachedEmail && cachedEmail === activeEmail) {
+      return cached;
+    }
+    return null;
+  });
   const [selectedCreatorId, setSelectedCreatorId] = useState(demoCreators[0].id);
   const [creatorFollows, setCreatorFollows] = useState(() =>
     safeParse('blendsy-creator-follows', [])
@@ -193,6 +216,26 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
 
   const loadNotifications = () => {
     setNotificationsLoading(true);
+    if (isSupabaseConfigured() && supabase && user?.id) {
+      Promise.resolve(
+        supabase
+          .from('user_notifications')
+          .select('*')
+          .eq('user_id', user.id)
+          .order('created_at', { ascending: false })
+          .limit(50)
+      )
+        .then(({ data }) => {
+          if (Array.isArray(data)) setNotifications(data);
+        })
+        .catch(() => {})
+        .finally(() => setNotificationsLoading(false));
+      return;
+    }
+    if (isSupabaseConfigured()) {
+      setNotificationsLoading(false);
+      return;
+    }
     fetch('/api/notifications', { credentials: 'same-origin' })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
@@ -216,6 +259,10 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
   const markNotificationRead = async (id) => {
     setNotifications((old) => old.map((n) => (n.id === id ? { ...n, is_read: true } : n)));
     try {
+      if (isSupabaseConfigured() && supabase && user?.id) {
+        await supabase.from('user_notifications').update({ is_read: true }).eq('id', id).eq('user_id', user.id);
+        return;
+      }
       await fetch(`/api/notifications/${encodeURIComponent(id)}/read`, {
         method: 'PATCH',
         credentials: 'same-origin',
@@ -228,6 +275,10 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
   const markAllNotificationsRead = async () => {
     setNotifications((old) => old.map((n) => ({ ...n, is_read: true })));
     try {
+      if (isSupabaseConfigured() && supabase && user?.id) {
+        await supabase.from('user_notifications').update({ is_read: true }).eq('user_id', user.id);
+        return;
+      }
       await fetch('/api/notifications/mark-all-read', {
         method: 'POST',
         credentials: 'same-origin',
@@ -244,15 +295,22 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
   const [business, setBusiness] = useState(() =>
     safeParse('blendsy-business', { name: 'Your business', type: 'Restaurant' })
   );
-  const [profile, setProfile] = useState(() =>
-    safeParse('blendsy-profile', {
-      name: user?.name || '',
-      email: user?.email || '',
-      phone: '',
-      city: '',
-      heat: 'Medium',
-    })
-  );
+  const [profile, setProfile] = useState(() => {
+    const stored = safeParse('blendsy-profile', null);
+    const sameEmail =
+      stored &&
+      user?.email &&
+      String(stored.email || '').toLowerCase() === String(user.email).toLowerCase();
+    return {
+      name: user?.name || (sameEmail ? stored.name : '') || '',
+      email: user?.email || (sameEmail ? stored.email : '') || '',
+      phone: user?.phone || (sameEmail ? stored.phone : '') || '',
+      address: user?.address || (sameEmail ? stored.address : '') || '',
+      city: user?.city || (sameEmail ? stored.city : '') || '',
+      pin: user?.pin || (sameEmail ? stored.pin : '') || '',
+      heat: user?.heatPreference || (sameEmail ? stored.heat : '') || 'Medium',
+    };
+  });
   const [orders, setOrders] = useState(() => safeParse('blendsy-orders', []));
   const [rfqs, setRfqs] = useState(() => safeParse('blendsy-rfqs', []));
   const [samples, setSamples] = useState(() => safeParse('blendsy-samples', []));
@@ -277,6 +335,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
   const [selectedRecipe, setSelectedRecipe] = useState(recipes[0]);
 
   const trackEvent = (eventType, entityType, entityId, extra = {}) => {
+    if (isSupabaseConfigured()) return;
     fetch('/api/events', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -290,9 +349,142 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
     }).catch(() => { });
   };
 
-  // Sync live catalog (prices, stock, banners, weekly merchandising collections) & orders from backend SQLite API
+  const mapSupabaseOrder = (srv) => {
+    const statusText = String(srv.fulfilment_status || 'Order Placed');
+    const inferredStep =
+      Number(srv.tracking_step || 0) > 0
+        ? Number(srv.tracking_step)
+        : /deliver/i.test(statusText)
+          ? 6
+          : /out for/i.test(statusText)
+            ? 5
+            : /ship/i.test(statusText)
+              ? 4
+              : /pack/i.test(statusText)
+                ? 3
+                : /cancel/i.test(statusText)
+                  ? 0
+                  : 1;
+    return {
+      id: srv.id,
+      user_id: srv.user_id,
+      userId: srv.user_id,
+      invoice_storage_path: srv.invoice_storage_path || '',
+      date: srv.created_at ? new Date(srv.created_at).toLocaleDateString('en-IN') : new Date().toLocaleDateString('en-IN'),
+      expectedDelivery: srv.estimated_delivery || '',
+      items: (srv.order_items || srv.items || []).map((it) => {
+        const matchedProd = liveProducts.find(
+          (p) => (it.product_id && Number(p.id) === Number(it.product_id)) || p.name === it.name
+        );
+        return {
+          id: it.product_id || it.id,
+          name: it.name,
+          unit: it.unit || '100 g',
+          qty: Number(it.qty || 1),
+          price: Number(it.unit_price ?? it.price ?? 0),
+          image: it.image || matchedProd?.image || '',
+          color: matchedProd?.color || '#6E432C',
+          palette: matchedProd?.palette || 'cacao',
+        };
+      }),
+      total: Number(srv.total || 0),
+      discount: Number(srv.discount || 0),
+      deliveryFee: Number(srv.delivery_fee || 0),
+      delivery: srv.delivery_address || srv.delivery || {},
+      paymentMethod: srv.payment_method || 'Cash on Delivery',
+      paymentStatus: srv.payment_status || 'Pending',
+      paymentState:
+        statusText === 'Cancelled' || /cancel|fail|refund/i.test(String(srv.payment_status || ''))
+          ? 'Cancelled'
+          : /pending|to pay|unpaid|cod_pending/i.test(String(srv.payment_status || 'Pending'))
+            ? 'To Pay'
+            : 'Confirmed',
+      cancelled: statusText === 'Cancelled' || /cancel/i.test(String(srv.payment_status || '')),
+      returnStatus: srv.return_reason ? 'Return Requested' : '',
+      trackingStep: inferredStep,
+      deliveryStatus: statusText,
+      status: statusText,
+      courier: srv.courier || '',
+      awbNumber: srv.awb_number || '',
+    };
+  };
+
+  // Sync live catalog from Supabase (when configured) or local SQLite fallback
   useEffect(() => {
     let active = true;
+
+    if (isSupabaseConfigured() && supabase) {
+      Promise.all([
+        supabase
+          .from('products')
+          .select('*')
+          .eq('published', true)
+          .eq('archived', false)
+          .eq('purchasable', true)
+          .order('id', { ascending: true }),
+        supabase.from('inventory').select('product_id, stock_qty, reserved_qty, min_stock_level'),
+      ])
+        .then(([{ data: sbProducts }, { data: sbInventory }]) => {
+          if (!active || !Array.isArray(sbProducts) || sbProducts.length === 0) return;
+          const invMap = new Map();
+          for (const inv of sbInventory || []) {
+            if (!invMap.has(inv.product_id)) invMap.set(inv.product_id, inv);
+          }
+          const mapped = sbProducts.map((p) => {
+            const inv = invMap.get(p.id);
+            const avail = inv ? Math.max(0, Number(inv.stock_qty || 0) - Number(inv.reserved_qty || 0)) : 60;
+            return {
+              id: p.id,
+              product_id: p.id,
+              sku: p.sku,
+              name: p.name,
+              kind: p.kind,
+              collections: Array.isArray(p.collections) ? p.collections : [],
+              unit: p.unit || '100 g',
+              packSizes: Array.isArray(p.pack_sizes) ? p.pack_sizes : ['100 g', '250 g', '500 g'],
+              heat: p.heat || 'Medium',
+              note: p.note || '',
+              description: p.description || '',
+              origin: p.origin || '',
+              image: p.primary_image_url || '/products/garam masala.png',
+              primary_image_url: p.primary_image_url || '',
+              gallery_urls: Array.isArray(p.gallery_urls) ? p.gallery_urls : [],
+              color: p.color || '#6E432C',
+              palette: p.palette || 'cacao',
+              price: Number(p.base_price || 0),
+              mrp: p.mrp != null ? Number(p.mrp) : null,
+              wholesalePrice: Number(p.wholesale_price || 480),
+              moqKg: Number(p.moq_kg || 5),
+              moq: `${Number(p.moq_kg || 5)} kg`,
+              stockQty: avail,
+              minStockLevel: Number(inv?.min_stock_level ?? 10),
+              inStock: avail > 0,
+              bestseller: Boolean(p.bestseller),
+              featured: Boolean(p.featured),
+              trending: Boolean(p.trending),
+              purchasable: p.purchasable !== false,
+              published: p.published !== false,
+              sourceType: p.source_type || 'admin',
+              creatorName: p.creator_name || '',
+            };
+          });
+          setLiveProducts(mapped);
+          // Sync creator blends with real Supabase product IDs so creator blend checkouts succeed
+          const sbCreators = mapped.filter((p) => p.sourceType === 'creator');
+          if (sbCreators.length > 0) {
+            setCreatorBlends((prev) =>
+              prev.map((cb) => {
+                const match = sbCreators.find((sp) => sp.name.toLowerCase() === String(cb.name || '').toLowerCase());
+                return match ? { ...cb, id: match.id, product_id: match.id, price: match.price, inStock: match.inStock } : cb;
+              })
+            );
+          }
+        })
+        .catch(() => {});
+
+      return () => { active = false; };
+    }
+
     fetch('/api/catalog')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
@@ -368,6 +560,34 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
     [customBlends]
   );
   useEffect(() => localStorage.setItem('blendsy-orders', JSON.stringify(orders)), [orders]);
+
+  // Always hydrate & refresh customer orders from Supabase on sign-in and whenever opening My Orders
+  const isViewingOrders = page === 'My Orders' || page === 'Orders & invoices';
+  useEffect(() => {
+    if (!isSupabaseConfigured() || !user?.id) return;
+    let active = true;
+    fetchSupabaseCustomerOrders()
+      .then((sbOrders) => {
+        if (!active || !Array.isArray(sbOrders)) return;
+        const mapped = sbOrders.map(mapSupabaseOrder);
+        setOrders((prev) => {
+          const byId = new Map(mapped.map((m) => [m.id, m]));
+          // Keep any local orders belonging to the same user that haven't synced yet
+          for (const localOrd of prev) {
+            const belongsToUser =
+              localOrd.userId === user.id ||
+              localOrd.user_id === user.id ||
+              (user.email && String(localOrd.delivery?.email || '').toLowerCase() === String(user.email).toLowerCase());
+            if (belongsToUser && !byId.has(localOrd.id)) {
+              byId.set(localOrd.id, localOrd);
+            }
+          }
+          return Array.from(byId.values());
+        });
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [user?.id, isViewingOrders]);
   useEffect(() => localStorage.setItem('blendsy-rfqs', JSON.stringify(rfqs)), [rfqs]);
 
   useEffect(() => {
@@ -386,6 +606,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
       { id: tempId, title, description: text, type, destination, is_read: false, created_at: createdAt },
       ...old,
     ]);
+    if (isSupabaseConfigured()) return;
     fetch('/api/notifications', {
       method: 'POST',
       credentials: 'same-origin',
@@ -405,6 +626,23 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
   const ROOT_B2B_TABS = ['Business overview', 'Inventory', 'Samples', 'Bulk orders', 'Request a quote', 'Private label'];
 
   const go = (p) => {
+    const isCreatorPage = p === 'Creator dashboard' || CREATOR_NAV_SECTIONS.includes(p);
+    if (isCreatorPage && user?.isVerifiedCreator) {
+      if (mode !== 'CREATOR') {
+        setMode('CREATOR');
+        localStorage.setItem('blendsy-mode', 'CREATOR');
+      }
+      if (!window.location.pathname.startsWith('/creator')) {
+        window.history.pushState({}, '', '/creator');
+      }
+    } else if (!isCreatorPage && mode === 'CREATOR') {
+      setMode('D2C');
+      localStorage.setItem('blendsy-mode', 'D2C');
+      if (window.location.pathname.startsWith('/creator')) {
+        window.history.pushState({}, '', '/');
+      }
+    }
+
     setPage((prev) => {
       if (prev && prev !== p && prev !== 'Welcome') {
         setNavStack((s) => (ROOT_D2C_TABS.includes(p) || ROOT_B2B_TABS.includes(p) ? [] : [...s.slice(-9), prev]));
@@ -425,9 +663,11 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
       }
       loadNotifications();
     } else if (
-      window.location.pathname.startsWith('/fresh-gallery') ||
-      window.location.pathname.startsWith('/notifications') ||
-      window.location.pathname.startsWith('/blend-lab')
+      !isCreatorPage &&
+      (window.location.pathname.startsWith('/fresh-gallery') ||
+        window.location.pathname.startsWith('/notifications') ||
+        window.location.pathname.startsWith('/blend-lab') ||
+        window.location.pathname.startsWith('/creator'))
     ) {
       window.history.pushState({}, '', '/');
     }
@@ -453,7 +693,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
     if (m === 'CREATOR' && !user?.isVerifiedCreator) {
       setMode('D2C');
       localStorage.setItem('blendsy-mode', 'D2C');
-      go('Creator Dashboard');
+      go('Creator registration');
       return;
     }
     setMode(m);
@@ -473,11 +713,40 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
   };
 
   const refreshAuthSession = () => {
+    if (isSupabaseConfigured()) {
+      hydrateSupabaseSession()
+        .then((data) => {
+          if (!data?.authenticated || !data?.user) return;
+          (() => {
+    const sc = safeParse('blendsy-my-creator-profile', null);
+    const u = sc && sc.userId && sc.userId === data.user.id
+      ? { ...data.user, isVerifiedCreator: true, creatorProfile: sc }
+      : { ...data.user, isVerifiedCreator: Boolean(data.user.isVerifiedCreator) };
+    setUser(u);
+  })();
+          localStorage.setItem('blendsy-current-user', JSON.stringify(data.user));
+          if (data.user.isVerifiedCreator) {
+            setMode('CREATOR');
+            localStorage.setItem('blendsy-mode', 'CREATOR');
+            window.history.pushState({}, '', '/creator');
+            go('Creator Dashboard');
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+
     fetch('/api/auth/me', { credentials: 'same-origin' })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (!data?.user) return;
-        setUser(data.user);
+        (() => {
+    const sc = safeParse('blendsy-my-creator-profile', null);
+    const u = sc && sc.userId && sc.userId === data.user.id
+      ? { ...data.user, isVerifiedCreator: true, creatorProfile: sc }
+      : { ...data.user, isVerifiedCreator: Boolean(data.user.isVerifiedCreator) };
+    setUser(u);
+  })();
         localStorage.setItem('blendsy-current-user', JSON.stringify(data.user));
         if (window.location.pathname.startsWith('/creator') && data.user.isVerifiedCreator) {
           setMode('CREATOR');
@@ -500,11 +769,60 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
   // Hydrate authenticated server-side user session & synced state on mount
   useEffect(() => {
     let active = true;
+    if (isSupabaseConfigured()) {
+      // Clear any stale local SQLite usr-... user left in localStorage
+      const cached = safeParse('blendsy-current-user', null);
+      if (cached?.id && String(cached.id).startsWith('usr-')) {
+        localStorage.removeItem('blendsy-current-user');
+    localStorage.removeItem('blendsy-my-creator-profile');
+    localStorage.removeItem('blendsy-creator-draft');
+      }
+      hydrateSupabaseSession()
+        .then((data) => {
+          if (!active || !data?.authenticated || !data?.user) return;
+          const dbCreator = data.user.creatorProfile || null;
+          const isCreator = Boolean(data.user.isVerifiedCreator && dbCreator);
+          const u = {
+            ...data.user,
+            isVerifiedCreator: isCreator,
+            creatorProfile: isCreator ? dbCreator : null,
+          };
+          setUser(u);
+          if (isCreator && dbCreator) {
+            setRegisteredCreator(dbCreator);
+            localStorage.setItem('blendsy-my-creator-profile', JSON.stringify(dbCreator));
+          } else {
+            setRegisteredCreator(null);
+            localStorage.removeItem('blendsy-my-creator-profile');
+            setMode((m) => (m === 'CREATOR' ? 'D2C' : m));
+          }
+          localStorage.setItem('blendsy-current-user', JSON.stringify(u));
+          setProfile((old) => ({
+            ...old,
+            name: data.user.name || old.name,
+            email: data.user.email || old.email,
+            phone: data.user.phone ?? old.phone,
+            address: data.user.address ?? old.address,
+            city: data.user.city ?? old.city,
+            pin: data.user.pin ?? old.pin,
+            heat: data.user.heatPreference || old.heat || 'Medium',
+          }));
+        })
+        .catch(() => {});
+      return () => { active = false; };
+    }
+
     fetch('/api/auth/me', { credentials: 'same-origin' })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (!active || !data?.user) return;
-        setUser(data.user);
+        (() => {
+    const sc = safeParse('blendsy-my-creator-profile', null);
+    const u = sc && sc.userId && sc.userId === data.user.id
+      ? { ...data.user, isVerifiedCreator: true, creatorProfile: sc }
+      : { ...data.user, isVerifiedCreator: Boolean(data.user.isVerifiedCreator) };
+    setUser(u);
+  })();
         localStorage.setItem('blendsy-current-user', JSON.stringify(data.user));
         if (window.location.pathname.startsWith('/creator') && data.user.isVerifiedCreator) {
           setMode('CREATOR');
@@ -518,9 +836,11 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
           ...old,
           name: data.user.name,
           email: data.user.email,
-          phone: data.user.phone || old.phone,
-          address: data.user.address || old.address,
-          city: data.user.city || old.city,
+          phone: data.user.phone ?? old.phone,
+          address: data.user.address ?? old.address,
+          city: data.user.city ?? old.city,
+          pin: data.user.pin ?? old.pin,
+          heat: data.user.heatPreference || old.heat || 'Medium',
         }));
         if (data.state) {
           if (Array.isArray(data.state.cart)) setCart(data.state.cart);
@@ -533,9 +853,9 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
     return () => { active = false; };
   }, []);
 
-  // Auto-sync cart, wishlist, pantry & custom blends to SQLite when authenticated
+  // Auto-sync cart, wishlist, pantry & custom blends to SQLite when local backend mode is active
   useEffect(() => {
-    if (!user?.id) return;
+    if (!user?.id || isSupabaseConfigured()) return;
     const t = setTimeout(() => {
       fetch('/api/customer/state', {
         method: 'PUT',
@@ -553,7 +873,15 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
     delete cleanUser.syncedState;
     setUser(cleanUser);
     localStorage.setItem('blendsy-current-user', JSON.stringify(cleanUser));
-    setProfile((old) => ({ ...old, name: cleanUser.name, email: cleanUser.email }));
+    setProfile({
+      name: cleanUser.name || '',
+      email: cleanUser.email || '',
+      phone: cleanUser.phone || '',
+      address: cleanUser.address || '',
+      city: cleanUser.city || '',
+      pin: cleanUser.pin || '',
+      heat: cleanUser.heatPreference || 'Medium',
+    });
     if (synced) {
       if (Array.isArray(synced.cart)) setCart(synced.cart);
       if (Array.isArray(synced.wishlist)) setWishlist(synced.wishlist);
@@ -583,12 +911,60 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
     if (blockedNotice) setToast(blockedNotice);
   }, [blockedNotice]);
 
+  const clearAccountStorage = () => {
+    [
+      'blendsy-orders',
+      'blendsy-current-user',
+      'blendsy-my-creator-profile',
+      'blendsy-creator-draft',
+      'blendsy-rfqs',
+      'blendsy-samples',
+      'blendsy-private-label',
+      'blendsy-inventory',
+      'blendsy-inventory-history',
+      'blendsy-business',
+      'blendsy-b2b-docs',
+      'blendsy-b2b-team',
+      'blendsy-b2b-drafts',
+      'blendsy-b2b-schedules',
+      'blendsy-b2b-partners',
+      'blendsy-b2b-mfg',
+      'blendsy-b2b-export',
+      'blendsy-b2b-tickets',
+      'blendsy-formulation-statuses',
+      'blendsy-custom-blends',
+      'blendsy-saved',
+      'blendsy-pantry',
+      'blendsy-cart',
+      'blendsy-profile',
+      'blendsy-payment-methods',
+      'blendsy-reel-likes',
+      'blendsy-reel-saves',
+      'blendsy-reel-follows',
+      'blendsy-reel-comments',
+    ].forEach((k) => localStorage.removeItem(k));
+  };
+
   const handleLogout = async () => {
-    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => { });
+    await signOutSupabaseWithSync();
+    if (!isSupabaseConfigured()) {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => { });
+    }
     setUser(null);
-    localStorage.removeItem('blendsy-current-user');
-    setMode('');
-    localStorage.removeItem('blendsy-mode');
+    setOrders([]);
+    setRfqs([]);
+    setSamples([]);
+    setInventory([]);
+    setWishlist([]);
+    setCart([]);
+    setCustomBlends([]);
+    setPaymentMethods([]);
+    setPantry(samplePantryItems);
+    setProfile({ name: '', email: '', phone: '', address: '', city: '', pin: '', heat: 'Medium' });
+    clearAccountStorage();
+    setRegisteredCreator(null);
+    setMode('D2C');
+    localStorage.setItem('blendsy-mode', 'D2C');
     if (onGlobalLogout) {
       onGlobalLogout();
       return;
@@ -598,7 +974,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
   };
 
   const trackProductEvent = (eventType, product) => {
-    if (!product) return;
+    if (!product || isSupabaseConfigured()) return;
     fetch('/api/analytics/track', {
       method: 'POST',
       credentials: 'include',
@@ -641,10 +1017,42 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
     setToast(`${item.name} moved to My Wishlist.`);
   };
 
+  useEffect(() => {
+    if (!user?.id) return;
+    const savedWl = safeParse(`blendsy-wishlist-${user.id}`, null);
+    if (Array.isArray(savedWl)) {
+      setWishlist(savedWl);
+    } else {
+      setWishlist([]);
+    }
+    const savedPantry = safeParse(`blendsy-pantry-${user.id}`, null);
+    if (Array.isArray(savedPantry)) {
+      setPantry(savedPantry);
+    } else {
+      setPantry(samplePantryItems);
+    }
+    const savedPm = safeParse(`blendsy-payment-methods-${user.id}`, null);
+    if (Array.isArray(savedPm)) {
+      setPaymentMethods(savedPm);
+    } else {
+      setPaymentMethods([]);
+    }
+    setProfile({
+      name: user.name || '',
+      email: user.email || '',
+      phone: user.phone || '',
+      address: user.address || '',
+      city: user.city || '',
+      pin: user.pin || '',
+      heat: user.heatPreference || 'Medium',
+    });
+    setSupportForm((prev) => ({ ...prev, email: prev.email || user.email || '' }));
+  }, [user?.id]);
+
   const toggleWishlist = (id) => {
     setWishlist((old) => {
-      const exists = old.includes(id);
-      const next = exists ? old.filter((x) => x !== id) : [...old, id];
+      const exists = old.some((x) => String(x) === String(id));
+      const next = exists ? old.filter((x) => String(x) !== String(id)) : [...old, id];
       if (user?.id) {
         localStorage.setItem(`blendsy-wishlist-${user.id}`, JSON.stringify(next));
       }
@@ -653,8 +1061,33 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
     });
   };
 
+  // Hydrate saved formulations / custom blends from Supabase on sign-in
+  useEffect(() => {
+    if (!isSupabaseConfigured() || !user?.id) return;
+    let active = true;
+    invokeEdgeFunction('b2b-portal/formulations', { method: 'GET' })
+      .then((res) => {
+        if (!active || !Array.isArray(res?.formulations)) return;
+        const mapped = res.formulations.map((f) => ({
+          id: f.id,
+          name: f.blend_name,
+          totalGrams: Number(f.total_grams || 100),
+          price: Number(f.calculated_price || 179),
+          packageName: f.package_name || 'Commercial Batch Pouch',
+          ingredients: Array.isArray(f.composition) ? f.composition : [],
+          status: f.production_status || 'Draft',
+          custom: true,
+          createdAt: f.created_at,
+        }));
+        setCustomBlends(mapped);
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [user?.id]);
+
   useEffect(() => {
     const onMessage = (e) => {
+      if (e.origin && e.origin !== window.location.origin) return;
       const data = e.data;
       if (!data || typeof data !== 'object') return;
       if (data.type === 'blendsy:add-to-cart' && data.item) {
@@ -664,40 +1097,87 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
       } else if (data.type === 'blendsy:navigate' && data.to === '/cart') {
         go('Cart');
       } else if (data.type === 'blendsy:save-blend' && data.blend) {
+        const tempId =
+          data.blend.isEdit && data.blend.id
+            ? data.blend.id
+            : `blend-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const blendRecord = {
+          ...data.blend,
+          id: tempId,
+          custom: true,
+          totalGrams: Number(data.blend.totalGrams || 100),
+          price:
+            Number(data.blend.price) > 0
+              ? Number(data.blend.price)
+              : Math.round(149 + Math.max(0, ((Number(data.blend.totalGrams) || 100) - 50) * 0.6)),
+          status: data.blend.status || 'Draft',
+        };
         setCustomBlends((old) => {
           if (data.blend.isEdit && old.some((x) => x.id === data.blend.id)) {
-            return old.map((x) => (x.id === data.blend.id ? { ...x, ...data.blend } : x));
+            return old.map((x) => (x.id === data.blend.id ? { ...x, ...blendRecord } : x));
           }
-          const uniqueId = old.some((x) => x.id === data.blend.id)
-            ? `blend-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-            : data.blend.id || `blend-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-          return [{ ...data.blend, id: uniqueId }, ...old];
+          return [blendRecord, ...old];
         });
-        setToast(`Saved "${data.blend.name}" to My Blend`);
-        fetch('/api/blends', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: data.blend.name,
-            customerName: user?.name || 'Guest Blender',
-            customerEmail: user?.email || '',
-            grind: data.blend.grind || 'medium',
-            totalGrams: data.blend.totalGrams || 100,
-            estimatedPrice: data.blend.price || 199,
-            ingredients: data.blend.ingredients || [],
-          }),
-        }).catch(() => { });
+        setToast(mode === 'B2B' ? `Saved "${blendRecord.name}" to Formulations` : `Saved "${blendRecord.name}" to My Blend`);
+
+        if (isSupabaseConfigured() && user?.id) {
+          const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(tempId));
+          const ep = data.blend.isEdit && isUuid ? `b2b-portal/formulations/${tempId}` : 'b2b-portal/formulations';
+          const method = data.blend.isEdit && isUuid ? 'PATCH' : 'POST';
+          invokeEdgeFunction(ep, {
+            method,
+            body: {
+              name: blendRecord.name,
+              totalGrams: blendRecord.totalGrams,
+              packageName: blendRecord.packageName || 'Commercial Batch Pouch',
+              ingredients: blendRecord.ingredients || [],
+              ownerType: mode === 'B2B' ? 'b2b' : 'customer',
+              status: blendRecord.status,
+            },
+          })
+            .then((res) => {
+              if (res?.formulation?.id && res.formulation.id !== tempId) {
+                setCustomBlends((old) =>
+                  old.map((x) =>
+                    x.id === tempId
+                      ? {
+                          ...x,
+                          id: res.formulation.id,
+                          price: Number(res.formulation.calculated_price || x.price),
+                        }
+                      : x
+                  )
+                );
+              }
+            })
+            .catch(() => {});
+        } else {
+          fetch('/api/blends', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              name: data.blend.name,
+              customerName: user?.name || 'Guest Blender',
+              customerEmail: user?.email || '',
+              grind: data.blend.grind || 'medium',
+              totalGrams: data.blend.totalGrams || 100,
+              estimatedPrice: data.blend.price || 199,
+              ingredients: data.blend.ingredients || [],
+            }),
+          }).catch(() => {});
+        }
       }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, []);
+  }, [user?.id, mode]);
 
   const submitOrder = ({
     delivery,
     deliveryOption,
     paymentMethod,
     paymentState = 'Confirmed',
+    couponCode = '',
     discount,
     deliveryFee,
     total,
@@ -706,13 +1186,16 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
     const expDate = new Date(
       Date.now() + (deliveryOption === 'express' ? 2 : 4) * 86400000
     ).toLocaleDateString('en-IN');
-    const id = 'BL-' + Date.now().toString().slice(-6);
+    const tempId = 'BL-' + Date.now().toString().slice(-6);
+    const cartSnapshot = [...cart];
     const o = {
-      id,
+      id: tempId,
+      _optimistic: true,
+      user_id: user?.id || '',
       userId: user?.id || 'guest',
       date: new Date().toLocaleDateString('en-IN'),
       expectedDelivery: expDate,
-      items: cart,
+      items: cartSnapshot,
       total,
       discount,
       deliveryFee,
@@ -722,78 +1205,314 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
       paymentState,
       paymentStatus:
         paymentState === 'To Pay'
-          ? 'Payment Pending'
+          ? 'Pending'
           : paymentMethod === 'Cash on Delivery'
-            ? 'COD (Demo)'
-            : 'Sandbox Payment Confirmed',
+            ? 'COD_Pending'
+            : 'Pending',
       trackingStep: paymentState === 'To Pay' ? 0 : 1,
       deliveryStatus: TRACKING_STAGES[paymentState === 'To Pay' ? 0 : 1],
       status:
         paymentState === 'To Pay'
           ? 'Awaiting Payment'
-          : 'Demo Order — Sandbox Confirmed',
+          : 'Order Placed',
     };
-    setOrders([o, ...orders]);
+    setOrders((prev) => [o, ...prev]);
     setCart([]);
-    pushNotification(`Order ${id} placed (${o.paymentStatus}).`);
-    // Persist order to backend SQLite DB so Admin Portal & Order Tracking stay in sync
+    pushNotification(`Order ${tempId} placed (${o.paymentStatus}).`);
+
+    // Force Supabase order creation (checkout-order/create -> public.orders + order_items -> trg_orders_sheet_sync -> Sheets)
+    if (isSupabaseConfigured()) {
+      createSupabaseOrder({
+        channel: mode === 'B2B' ? 'B2B' : 'D2C',
+        items: cartSnapshot,
+        deliveryAddress: {
+          name: delivery?.name || user?.name || profile?.name || 'Blendsy Customer',
+          email: delivery?.email || user?.email || profile?.email || '',
+          phone: delivery?.phone || user?.phone || profile?.phone || '',
+          line1: delivery?.address || delivery?.line1 || '',
+          city: delivery?.city || '',
+          state: delivery?.state || '',
+          pincode: delivery?.pin || delivery?.pincode || '',
+        },
+        deliveryOption,
+        couponCode: couponCode || '',
+        paymentMethod,
+      })
+        .then((sbOrder) => {
+          if (sbOrder?.order_id) {
+            setOrders((prev) =>
+              prev.map((item) =>
+                item.id === tempId
+                  ? {
+                      ...item,
+                      _optimistic: false,
+                      id: sbOrder.order_id,
+                      total: Number(sbOrder.total ?? item.total),
+                      discount: Number(sbOrder.discount ?? item.discount),
+                      deliveryFee: Number(sbOrder.delivery_fee ?? item.deliveryFee),
+                      paymentStatus: sbOrder.payment_status || item.paymentStatus,
+                    }
+                  : item
+              )
+            );
+            // Auto-activate live Razorpay Checkout whenever server returns a live Razorpay order
+            if (sbOrder.requiresOnlinePayment && sbOrder.razorpayOrderId) {
+              launchLiveRazorpayCheckout({
+                orderId: sbOrder.order_id,
+                razorpayOrderId: sbOrder.razorpayOrderId,
+                amountPaise: sbOrder.amountPaise || sbOrder.amount_paise,
+                currency: sbOrder.currency || 'INR',
+                keyId: sbOrder.keyId,
+                customer: {
+                  name: delivery?.name || user?.name || profile?.name || '',
+                  email: delivery?.email || user?.email || profile?.email || '',
+                  phone: delivery?.phone || user?.phone || profile?.phone || '',
+                },
+                onVerified: () => {
+                  setToast(`Payment verified for order ${sbOrder.order_id}.`);
+                  fetchSupabaseCustomerOrders()
+                    .then((sbOrders) => {
+                      if (Array.isArray(sbOrders) && sbOrders.length > 0) {
+                        setOrders(sbOrders.map(mapSupabaseOrder));
+                      }
+                    })
+                    .catch(() => {});
+                },
+                onCancelled: () => {
+                  setToast(`Payment cancelled for order ${sbOrder.order_id}.`);
+                  fetchSupabaseCustomerOrders()
+                    .then((sbOrders) => {
+                      if (Array.isArray(sbOrders)) {
+                        setOrders(sbOrders.map(mapSupabaseOrder));
+                      }
+                    })
+                    .catch(() => {});
+                },
+                onError: (payErr) => {
+                  setToast(payErr?.message || 'Payment verification failed. Please retry from My Orders.');
+                },
+              }).catch(() => {});
+            }
+
+            // Also refresh authoritative order list from Supabase so My Orders always matches DB
+            fetchSupabaseCustomerOrders()
+              .then((sbOrders) => {
+                if (Array.isArray(sbOrders) && sbOrders.length > 0) {
+                  setOrders(sbOrders.map(mapSupabaseOrder));
+                }
+              })
+              .catch(() => {});
+          }
+        })
+        .catch((err) => {
+          setToast(err?.message || 'Could not save order to Supabase. Please sign in and retry.');
+        });
+      return o;
+    }
+
+    // Local SQLite fallback ONLY when Supabase is not configured
     fetch('/api/orders', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         channel: mode === 'B2B' ? 'B2B' : 'D2C',
-        items: cart,
+        items: cartSnapshot,
         delivery,
         deliveryOption,
         paymentMethod,
         paymentState,
       }),
-    }).catch(() => { });
+    })
+      .then(() => triggerSheetsSync('order_placed'))
+      .catch(() => { });
     return o;
   };
 
-  const submitRfq = () => {
+  const submitRfq = async () => {
     if (!form.product || !form.quantity) {
       setToast('Add a product and quantity to continue');
       return;
     }
-    setRfqs([
-      { id: 'RFQ-' + Date.now().toString().slice(-5), ...form, status: 'Submitted (Demo)' },
-      ...rfqs,
-    ]);
-    fetch('/api/b2b/requests', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        requestType: 'rfq',
-        businessName: form.company || business?.name || 'B2B Buyer',
-        contactEmail: business?.email || profile?.email || '',
-        title: `${form.product} (${form.quantity})`,
-        payload: form,
-      }),
-    }).catch(() => { });
+    const tempId = 'RFQ-' + Date.now().toString().slice(-5);
+    const localEntry = { id: tempId, ...form, status: 'Pending' };
+    setRfqs((prev) => [localEntry, ...prev]);
+    const payloadSnap = { ...form };
     setForm({});
+    if (isSupabaseConfigured()) {
+      try {
+        const res = await invokeEdgeFunction('b2b-portal/requests', {
+          method: 'POST',
+          body: {
+            requestType: 'rfq',
+            businessName: payloadSnap.company || business?.name || 'B2B Buyer',
+            contactEmail: business?.email || profile?.email || user?.email || '',
+            title: `${payloadSnap.product} (${payloadSnap.quantity})`,
+            payload: payloadSnap,
+          },
+        });
+        if (res?.request?.id) {
+          setRfqs((prev) =>
+            prev.map((r) =>
+              r.id === tempId ? { ...r, id: res.request.id, status: res.request.status || 'Pending' } : r
+            )
+          );
+        }
+      } catch (err) {
+        setToast(err?.message || 'Could not save quotation request to server.');
+        return;
+      }
+    } else {
+      fetch('/api/b2b/requests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          requestType: 'rfq',
+          businessName: payloadSnap.company || business?.name || 'B2B Buyer',
+          contactEmail: business?.email || profile?.email || '',
+          title: `${payloadSnap.product} (${payloadSnap.quantity})`,
+          payload: payloadSnap,
+        }),
+      }).catch(() => {});
+    }
     setToast('Quotation request submitted');
   };
 
-  const handleRegisterCreator = (appForm) => {
-    const newCreator = {
-      id: 'creator-' + Date.now(),
+  const handleRegisterCreator = async (appForm) => {
+    const cleanHandle = '@' + appForm.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '.').replace(/^\.|\.$/g, '');
+    const accountEmail = String(user?.email || appForm.email || '').trim().toLowerCase();
+    let newCreator = {
+      id: user?.id || ('creator-' + Date.now()),
+      userId: user?.id || '',
+      email: accountEmail,
       name: appForm.name.trim(),
-      handle: '@' + appForm.name.trim().toLowerCase().replace(/\s+/g, '.'),
+      handle: cleanHandle.length >= 3 ? cleanHandle : ('@creator.' + Date.now()),
       avatar: appForm.avatar || '/products/image-10.jpg',
       speciality: appForm.speciality.trim(),
       location: appForm.location?.trim() || '',
       bio: appForm.bio.trim(),
+      social: appForm.social || '',
       followers: 0,
-      approvalStatus: 'Pending Approval (Demo)',
-      isDemo: true,
+      approvalStatus: 'Active Creator',
+      isDemo: false,
     };
+
+    if (isSupabaseConfigured() && supabase && user?.id) {
+      let persistedRow = null;
+      let persistError = null;
+      const safeAvatar =
+        newCreator.avatar && newCreator.avatar.length <= 200000
+          ? newCreator.avatar
+          : '/products/image-10.jpg';
+
+      // Primary path: creator-studio/apply Edge Function (persists public.creators + user_roles)
+      try {
+        const res = await invokeEdgeFunction('creator-studio/apply', {
+          method: 'POST',
+          body: {
+            email: accountEmail,
+            userId: user.id,
+            name: newCreator.name,
+            handle: newCreator.handle,
+            bio: newCreator.bio,
+            speciality: newCreator.speciality,
+            location: newCreator.location,
+            avatarUrl: safeAvatar,
+            socialLinks: appForm.social || '',
+          },
+        });
+        persistedRow = res?.creator || null;
+      } catch (efErr) {
+        persistError = efErr;
+      }
+
+      // Secondary atomic fallback: SECURITY DEFINER RPC register_self_as_creator
+      if (!persistedRow) {
+        try {
+          const { data: rpcRow, error: rpcErr } = await supabase.rpc('register_self_as_creator', {
+            p_name: newCreator.name,
+            p_handle: newCreator.handle,
+            p_speciality: newCreator.speciality,
+            p_location: newCreator.location,
+            p_bio: newCreator.bio,
+            p_avatar_url: safeAvatar,
+            p_social_links: appForm.social || '',
+          });
+          if (rpcErr) throw rpcErr;
+          persistedRow = rpcRow || null;
+          persistError = null;
+        } catch (rpcErr) {
+          persistError = rpcErr;
+        }
+      }
+
+      // Tertiary direct RLS fallback: upsert directly into public.creators as owner
+      if (!persistedRow) {
+        try {
+          const fallbackHandle = `${newCreator.handle}.${String(user.id).replace(/-/g, '').slice(0, 6)}`;
+          const { data: directRow, error: directErr } = await supabase
+            .from('creators')
+            .upsert(
+              {
+                user_id: user.id,
+                name: newCreator.name,
+                handle: fallbackHandle,
+                email: newCreator.email,
+                avatar_url: safeAvatar,
+                speciality: newCreator.speciality,
+                location: newCreator.location,
+                bio: newCreator.bio,
+                social_links: appForm.social || '',
+                verified_email: true,
+                approval_status: 'approved',
+                account_status: 'active',
+                invitation_status: 'accepted',
+                updated_at: new Date().toISOString(),
+              },
+              { onConflict: 'user_id' }
+            )
+            .select('*')
+            .single();
+          if (directErr) throw directErr;
+          persistedRow = directRow || null;
+          persistError = null;
+        } catch (directErr) {
+          persistError = directErr;
+        }
+      }
+
+      if (persistedRow) {
+        newCreator = {
+          ...newCreator,
+          id: persistedRow.id || newCreator.id,
+          userId: persistedRow.user_id || user.id,
+          handle: persistedRow.handle || newCreator.handle,
+          avatar: persistedRow.avatar_url || newCreator.avatar,
+          approvalStatus: 'Active Creator',
+        };
+        triggerSheetsSync('creator_registered');
+      } else if (persistError) {
+        setToast(persistError.message || 'Could not save creator profile to Supabase. Please retry.');
+        throw persistError;
+      }
+    }
+
     setRegisteredCreator(newCreator);
     localStorage.setItem('blendsy-my-creator-profile', JSON.stringify(newCreator));
-    const nextCreators = [newCreator, ...creators];
+    const nextCreators = [newCreator, ...creators.filter((c) => c.userId !== newCreator.userId && c.id !== newCreator.id)];
     setCreators(nextCreators);
     localStorage.setItem('blendsy-creators', JSON.stringify(nextCreators));
+
+    if (user) {
+      const updatedUser = {
+        ...user,
+        isVerifiedCreator: true,
+        creatorId: newCreator.id,
+        roles: Array.from(new Set([...(user.roles || ['customer']), 'creator'])),
+        creatorProfile: newCreator,
+      };
+      setUser(updatedUser);
+      localStorage.setItem('blendsy-current-user', JSON.stringify(updatedUser));
+    }
   };
 
   const saveQuickBlend = () => {
@@ -824,46 +1543,102 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
   };
 
   const duplicateBlend = (b) => {
+    const tempId = `blend-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const copy = {
       ...b,
-      id: `blend-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: tempId,
       name: `${b.name} (Copy)`,
       ingredients: Array.isArray(b.ingredients) ? b.ingredients.map((i) => ({ ...i })) : [],
       version: (b.version || 1) + 1,
+      status: 'Draft',
       createdAt: new Date().toISOString(),
     };
     setCustomBlends((old) => [copy, ...old]);
     setToast(`Duplicated "${b.name}"`);
+    if (isSupabaseConfigured() && user?.id) {
+      invokeEdgeFunction('b2b-portal/formulations', {
+        method: 'POST',
+        body: {
+          name: copy.name,
+          totalGrams: copy.totalGrams || 100,
+          packageName: copy.packageName || 'Commercial Batch Pouch',
+          ingredients: copy.ingredients,
+          ownerType: mode === 'B2B' ? 'b2b' : 'customer',
+          status: 'Draft',
+        },
+      })
+        .then((res) => {
+          if (res?.formulation?.id) {
+            setCustomBlends((old) =>
+              old.map((x) => (x.id === tempId ? { ...x, id: res.formulation.id } : x))
+            );
+          }
+        })
+        .catch(() => {});
+    }
   };
 
   const deleteBlend = (id) => {
     setCustomBlends((old) => old.filter((b) => b.id !== id));
     setToast('Blend removed');
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(id));
+    if (isSupabaseConfigured() && user?.id && isUuid) {
+      invokeEdgeFunction(`b2b-portal/formulations/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+    }
+  };
+
+  const updateBlendStage = (id, nextStage) => {
+    setCustomBlends((old) => old.map((b) => (b.id === id ? { ...b, status: nextStage } : b)));
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(id));
+    if (isSupabaseConfigured() && user?.id && isUuid) {
+      invokeEdgeFunction(`b2b-portal/formulations/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: { status: nextStage },
+      }).catch(() => {});
+    }
   };
 
   const reorderBlend = (b) => {
+    const totalG = Number(b.totalGrams || 100);
+    const computedPrice =
+      Number(b.price) > 0 ? Number(b.price) : Math.round(149 + Math.max(0, (totalG - 50) * 0.6));
     add({
       ...b,
       id: b.id,
       name: b.name,
       kind: 'Custom Blend',
-      unit: b.unit || `${b.totalGrams || 100} g`,
+      unit: b.unit || `${totalG} g`,
       custom: true,
-      price: Number(b.price) > 0 ? Number(b.price) : null,
+      price: computedPrice,
       ingredients: Array.isArray(b.ingredients) ? b.ingredients.map((i) => ({ ...i })) : [],
     });
     go('Cart');
   };
 
   const reorderFromHistory = (order) => {
+    const items = Array.isArray(order?.items) ? order.items : [];
+    if (items.length === 0) {
+      setToast('No reorderable line items found on this order.');
+      return;
+    }
     let addedCount = 0;
     let skipped = 0;
-    order.items.forEach((it) => {
-      const live = allProducts.find((p) => p.id === it.id);
+    items.forEach((it) => {
+      const live = allProducts.find(
+        (p) => (it.id !== undefined && String(p.id) === String(it.id)) || p.name === it.name
+      );
       if (live && live.inStock === false) {
         skipped += 1;
       } else {
-        add(live ? { ...live, unit: it.unit || live.unit } : it, it.qty || 1);
+        const isBulkUnit = /bulk|kg|quote/i.test(String(it.unit || ''));
+        const itemToAdd = live
+          ? {
+              ...live,
+              unit: it.unit || live.unit,
+              price: isBulkUnit && Number(it.price) > 0 ? Number(it.price) : live.price,
+            }
+          : it;
+        add(itemToAdd, Number(it.qty) || 1);
         addedCount += 1;
       }
     });
@@ -976,7 +1751,12 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
       title: 'Discover',
       items: [
         ['Blendio', 'Blendio', Clapperboard, '/animated icon/blendio.mp4'],
-        ['Blend Creators', 'Blend Creators', ChefHat, '/animated icon/creator.mp4'],
+        ...(!user?.isVerifiedCreator
+          ? [
+              ['Blend Creators', 'Blend Creators', ChefHat, '/animated icon/creator.mp4'],
+              ['Creator registration', 'Join as Creator', BadgeCheck, ''],
+            ]
+          : []),
       ],
     },
     {
@@ -1206,7 +1986,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               title="Blendsy Home"
               aria-label="Blendsy Home"
             >
-              <img src="/images/blendsy-header-mark.png" alt="Blendsy" />
+              <img src={blendsyHeaderMark} alt="Blendsy" />
             </button>
           ) : (
             <Logo />
@@ -1408,7 +2188,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               aria-label="Blendsy Home"
               title="Blendsy Home"
             >
-              <img src="/images/blendsy-header-mark.png" alt="Blendsy" />
+              <img src={blendsyHeaderMark} alt="Blendsy" />
             </button>
             <div className="crumb">
               <span className="crumb-page">{page}</span>
@@ -1540,6 +2320,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               creatorBlends={creatorBlends}
               creators={creators}
               go={go}
+              setToast={setToast}
             />
           )}
 
@@ -1549,6 +2330,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               onOpenRecipe={openRecipe}
               onOpenCreator={openCreator}
               add={add}
+              liveProducts={liveProducts}
             />
           )}
 
@@ -1580,7 +2362,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
                 localStorage.setItem('blendsy-creator-follows', JSON.stringify(next));
               }}
               goRegister={() => go('Creator registration')}
-              goDashboard={() => go('Creator dashboard')}
+              goDashboard={() => choose('CREATOR')}
               isRegisteredCreator={Boolean(registeredCreator)}
             />
           )}
@@ -1612,7 +2394,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
           {page === 'Creator registration' && (
             <CreatorRegisterPage
               onSubmitCreator={handleRegisterCreator}
-              goDashboard={() => go('Creator dashboard')}
+              goDashboard={() => choose('CREATOR')}
               setToast={setToast}
             />
           )}
@@ -1677,7 +2459,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
                           mode: blendLabSession.mode,
                           blend: blendLabSession.blend,
                         },
-                        '*'
+                        window.location.origin
                       );
                     } catch {
                       // ignore cross-origin issues
@@ -1732,6 +2514,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               methods={paymentMethods}
               setMethods={setPaymentMethods}
               setToast={setToast}
+              user={user}
             />
           )}
 
@@ -1769,6 +2552,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               add={add}
               onBack={() => go('Recipes')}
               onOpenProduct={openProduct}
+              liveProducts={liveProducts}
             />
           )}
 
@@ -1820,10 +2604,13 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               toggleSave={toggleWishlist}
               go={go}
               onOpenProduct={openProduct}
+              liveProducts={liveProducts}
             />
           )}
 
-          {page === 'Bulk orders' && <BulkOrdersPage add={add} go={go} setToast={setToast} />}
+          {page === 'Bulk orders' && (
+            <BulkOrdersPage add={add} go={go} setToast={setToast} liveProducts={liveProducts} user={user} />
+          )}
 
           {page === 'Request a quote' && (
             <RequestQuotePage
@@ -1832,6 +2619,8 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               rfqs={rfqs}
               setRfqs={setRfqs}
               submitRfq={submitRfq}
+              setToast={setToast}
+              user={user}
               onAcceptQuoteToCheckout={(quoteItem, qty) => {
                 add(quoteItem, qty);
                 go('Checkout');
@@ -1845,15 +2634,24 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               onDuplicateBlend={duplicateBlend}
               onDeleteBlend={deleteBlend}
               onReorderBlend={reorderBlend}
-              goStudio={() => go('Blend Lab')}
+              onUpdateStage={updateBlendStage}
+              goStudio={openNewBlendLab}
             />
           )}
 
           {page === 'Samples' && (
-            <SamplesPage samples={samples} setSamples={setSamples} setToast={setToast} />
+            <SamplesPage
+              samples={samples}
+              setSamples={setSamples}
+              setToast={setToast}
+              user={user}
+              liveProducts={liveProducts}
+            />
           )}
 
-          {page === 'Private label' && <PrivateLabelPage setToast={setToast} />}
+          {page === 'Private label' && (
+            <PrivateLabelPage setToast={setToast} user={user} liveProducts={liveProducts} />
+          )}
 
           {page === 'Orders & invoices' && (
             <B2BOrdersPage
@@ -1870,6 +2668,8 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               setInventory={setInventory}
               add={add}
               setToast={setToast}
+              liveProducts={liveProducts}
+              user={user}
             />
           )}
 
@@ -1878,27 +2678,28 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               business={business}
               setBusiness={setBusiness}
               setToast={setToast}
+              user={user}
             />
           )}
 
           {page === 'Business Partner Network' && (
-            <BusinessPartnerNetworkPage go={go} setToast={setToast} />
+            <BusinessPartnerNetworkPage go={go} setToast={setToast} user={user} />
           )}
 
           {page === 'Custom Manufacturing Requests' && (
-            <CustomManufacturingPage customBlends={customBlends} go={go} setToast={setToast} />
+            <CustomManufacturingPage customBlends={customBlends} go={go} setToast={setToast} user={user} />
           )}
 
           {page === 'Quality & Traceability' && (
-            <QualityTraceabilityPage setToast={setToast} />
+            <QualityTraceabilityPage setToast={setToast} user={user} />
           )}
 
           {page === 'Distributor & Export Partnerships' && (
-            <DistributorExportPage setToast={setToast} />
+            <DistributorExportPage setToast={setToast} user={user} />
           )}
 
           {page === 'Business Support Centre' && (
-            <BusinessSupportCentrePage go={go} setToast={setToast} />
+            <BusinessSupportCentrePage go={go} setToast={setToast} user={user} />
           )}
 
           {page === 'Help & support' && (
@@ -1917,23 +2718,40 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
                     return;
                   }
                   try {
-                    const res = await fetch('/api/support/tickets', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({
-                        source: mode === 'B2B' ? 'B2B' : 'D2C',
-                        name: user?.name || profile?.name || 'Customer',
-                        email: supportForm.email,
-                        subject: supportForm.topic,
-                        message: supportForm.message,
-                      }),
-                    });
-                    if (!res.ok) throw new Error('Could not submit ticket');
-                    const data = await res.json();
-                    setSupportForm({ email: '', topic: '', message: '' });
-                    setToast(`Support ticket ${data.id} submitted to Blendsy team.`);
-                  } catch {
-                    setToast('Could not reach support server. Please try again.');
+                    let ticketId = '';
+                    if (isSupabaseConfigured() && user?.id) {
+                      const res = await invokeEdgeFunction('b2b-portal/tickets', {
+                        method: 'POST',
+                        body: {
+                          source: mode === 'B2B' ? 'B2B' : 'D2C',
+                          name: user?.name || profile?.name || 'Customer',
+                          email: supportForm.email.trim(),
+                          category: mode === 'B2B' ? 'Business Enquiry' : 'General Support',
+                          subject: supportForm.topic.trim(),
+                          message: supportForm.message.trim(),
+                        },
+                      });
+                      ticketId = res?.ticket?.id || 'TKT';
+                    } else {
+                      const res = await fetch('/api/support/tickets', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          source: mode === 'B2B' ? 'B2B' : 'D2C',
+                          name: user?.name || profile?.name || 'Customer',
+                          email: supportForm.email,
+                          subject: supportForm.topic,
+                          message: supportForm.message,
+                        }),
+                      });
+                      if (!res.ok) throw new Error('Could not submit ticket');
+                      const data = await res.json();
+                      ticketId = data.id;
+                    }
+                    setSupportForm({ email: user?.email || '', topic: '', message: '' });
+                    setToast(`Support ticket ${ticketId} submitted to Blendsy team.`);
+                  } catch (err) {
+                    setToast(err?.message || 'Could not reach support server. Please try again.');
                   }
                 }}
               >
@@ -2074,7 +2892,6 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
 
 function RootPortalSwitch() {
   const [session, setSession] = useState(null);
-  const [demoMode, setDemoMode] = useState(false);
   const [checking, setChecking] = useState(true);
   const [blockedNotice, setBlockedNotice] = useState('');
   const [forceLoginPrompt, setForceLoginPrompt] = useState(() => {
@@ -2087,37 +2904,30 @@ function RootPortalSwitch() {
     }
   });
 
-  const curPath = typeof window !== 'undefined' ? window.location.pathname : '/';
+  const [curPath, setCurPath] = useState(() => (typeof window !== 'undefined' ? window.location.pathname : '/'));
   const isDedicatedAdminLogin = curPath === '/admin/login' || curPath === '/admin/staff-login';
+
+  useEffect(() => {
+    const onPop = () => setCurPath(window.location.pathname);
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
 
   useEffect(() => {
     let active = true;
     const resolveSession = async () => {
+      if (isSupabaseConfigured()) {
+        // Purge any legacy local SQLite usr-... session from localStorage
+        const cached = safeParse('blendsy-current-user', null);
+        if (cached?.id && String(cached.id).startsWith('usr-')) {
+          localStorage.removeItem('blendsy-current-user');
+        }
+        return hydrateSupabaseSession();
+      }
       try {
         const r = await fetch('/api/auth/session', { credentials: 'same-origin' });
         const ct = (r.headers.get('content-type') || '').toLowerCase();
         if (r.ok && ct.includes('application/json')) return await r.json();
-        // If deployed as a frontend-only static preview (no /api backend present),
-        // show the Blendsy Demo Account Gateway (Admin / Creator / User) and restore chosen role on refresh
-        if (r.status === 404 || !ct.includes('application/json')) {
-          try {
-            const savedStatic = sessionStorage.getItem('blendsy_static_demo_session');
-            if (savedStatic) {
-              const parsed = JSON.parse(savedStatic);
-              if (parsed && parsed.authenticated) {
-                setForceLoginPrompt(false);
-                return { ...parsed, demoMode: true, staticPreview: true };
-              }
-            }
-          } catch {
-            // ignore
-          }
-          return {
-            authenticated: false,
-            demoMode: true,
-            staticPreview: true,
-          };
-        }
         const adm = await fetch('/api/admin/auth/me', { credentials: 'same-origin' });
         if (adm.ok) {
           const ad = await adm.json();
@@ -2147,12 +2957,9 @@ function RootPortalSwitch() {
     resolveSession()
       .then((data) => {
         if (!active) return;
-        setDemoMode(Boolean(data?.demoMode));
-        const s = data && data.authenticated ? data : { authenticated: false, demoMode: Boolean(data?.demoMode) };
+        const s = data && data.authenticated ? data : { authenticated: false };
         const p = window.location.pathname;
         if (s.authenticated) {
-          // If the user opened /admin as a non-admin, or /creator as a non-creator, show the Login screen
-          // so they can enter the Admin or Creator email & password directly!
           if (p.startsWith('/admin') && s.accountType !== 'admin') {
             setForceLoginPrompt(true);
             setBlockedNotice('Sign in with an authorized Admin email and password to open the Admin Portal.');
@@ -2187,22 +2994,54 @@ function RootPortalSwitch() {
   }, []);
 
   const handleGlobalLogout = () => {
-    fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => { });
+    signOutSupabaseWithSync();
+    if (!isSupabaseConfigured()) {
+      fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => { });
+    }
     try {
       sessionStorage.removeItem('blendsy_tab_verified');
-      sessionStorage.removeItem('blendsy_static_demo_session');
     } catch {
       // ignore
     }
-    localStorage.removeItem('blendsy-current-user');
-    localStorage.removeItem('blendsy-mode');
+    [
+      'blendsy-orders',
+      'blendsy-current-user',
+      'blendsy-my-creator-profile',
+      'blendsy-creator-draft',
+      'blendsy-rfqs',
+      'blendsy-samples',
+      'blendsy-private-label',
+      'blendsy-inventory',
+      'blendsy-inventory-history',
+      'blendsy-business',
+      'blendsy-b2b-docs',
+      'blendsy-b2b-team',
+      'blendsy-b2b-drafts',
+      'blendsy-b2b-schedules',
+      'blendsy-b2b-partners',
+      'blendsy-b2b-mfg',
+      'blendsy-b2b-export',
+      'blendsy-b2b-tickets',
+      'blendsy-formulation-statuses',
+      'blendsy-custom-blends',
+      'blendsy-saved',
+      'blendsy-pantry',
+      'blendsy-cart',
+      'blendsy-profile',
+      'blendsy-payment-methods',
+      'blendsy-reel-likes',
+      'blendsy-reel-saves',
+      'blendsy-reel-follows',
+      'blendsy-reel-comments',
+    ].forEach((k) => localStorage.removeItem(k));
+    localStorage.setItem('blendsy-mode', 'D2C');
     window.history.replaceState({}, '', '/');
     setBlockedNotice('');
     setForceLoginPrompt(true);
-    setSession({ authenticated: false, demoMode });
+    setSession({ authenticated: false });
   };
 
-  if (isDedicatedAdminLogin && !demoMode && (!session?.authenticated || forceLoginPrompt)) {
+  if (isDedicatedAdminLogin && (!session?.authenticated || forceLoginPrompt)) {
     return <AdminApp onGlobalLogout={handleGlobalLogout} />;
   }
 
@@ -2229,47 +3068,31 @@ function RootPortalSwitch() {
       if (payload.accountType === 'admin') {
         const dest = payload.redirectTo || '/admin/dashboard';
         window.history.pushState({}, '', dest);
-        const nextSess = { authenticated: true, demoMode, accountType: 'admin', redirectTo: dest, admin: payload.admin };
-        if (payload.staticPreview) {
-          try { sessionStorage.setItem('blendsy_static_demo_session', JSON.stringify(nextSess)); } catch {}
-        }
-        setSession(nextSess);
+        setSession({ authenticated: true, accountType: 'admin', redirectTo: dest, admin: payload.admin });
         return;
       }
       const cleanUser = { ...payload };
       const synced = cleanUser.syncedState;
-      const isStatic = Boolean(cleanUser.staticPreview);
       delete cleanUser.syncedState;
-      delete cleanUser.staticPreview;
       localStorage.setItem('blendsy-current-user', JSON.stringify(cleanUser));
+      if (cleanUser.isVerifiedCreator && cleanUser.creatorProfile) {
+        localStorage.setItem('blendsy-my-creator-profile', JSON.stringify(cleanUser.creatorProfile));
+      } else {
+        localStorage.removeItem('blendsy-my-creator-profile');
+      }
       const acctType = payload.accountType || (cleanUser.isVerifiedCreator ? 'creator' : cleanUser.role === 'b2b' ? 'b2b' : 'customer');
       const keepFreshGallery = window.location.pathname.startsWith('/fresh-gallery');
       const dest = acctType === 'creator' ? '/creator' : keepFreshGallery ? '/fresh-gallery' : '/';
       localStorage.setItem('blendsy-mode', acctType === 'creator' ? 'CREATOR' : acctType === 'b2b' ? 'B2B' : 'D2C');
       window.history.pushState({}, '', dest);
-      const nextSess = {
+      setSession({
         authenticated: true,
-        demoMode,
         accountType: acctType,
         redirectTo: dest,
         user: cleanUser,
         state: synced,
-      };
-      if (isStatic) {
-        try { sessionStorage.setItem('blendsy_static_demo_session', JSON.stringify(nextSess)); } catch {}
-      }
-      setSession(nextSess);
+      });
     };
-
-    if (demoMode) {
-      return (
-        <BlendsyDemoLogin
-          guestCart={safeParse('blendsy-cart', [])}
-          guestWishlist={safeParse('blendsy-saved', [])}
-          onAuthenticated={handleAuthSuccess}
-        />
-      );
-    }
 
     const notice =
       blockedNotice ||

@@ -19,7 +19,6 @@ import {
   verifyPassword,
 } from './auth.mjs';
 import { buildAdminClientPayload, logStaffLoginAttempt } from './staffRbacRoutes.mjs';
-import { DEMO_ACCOUNTS, ensureDemoAccounts, isDemoModeEnabled } from './demoModeConfig.mjs';
 
 function mergeCartItems(existing = [], guest = []) {
   const byKey = new Map();
@@ -193,12 +192,10 @@ export async function handleUserAuthAndSync(req, res, pathname, method, db, read
 
   // ---------------- UNIFIED SESSION CHECK (ADMIN, CREATOR, B2B, CUSTOMER) ----------------
   if (pathname === '/api/auth/session' && method === 'GET') {
-    const demoMode = isDemoModeEnabled();
     const admin = getAuthenticatedAdmin(db, req);
     if (admin) {
       return sendJson(res, 200, {
         authenticated: true,
-        demoMode,
         accountType: 'admin',
         redirectTo: admin.isStaff ? '/admin/staff-dashboard' : '/admin/dashboard',
         admin: {
@@ -224,96 +221,13 @@ export async function handleUserAuthAndSync(req, res, pathname, method, db, read
       const redirectTo = accountType === 'creator' ? '/creator' : '/';
       return sendJson(res, 200, {
         authenticated: true,
-        demoMode,
         accountType,
         redirectTo,
         user: sanitizeUser(user),
         state,
       });
     }
-    return sendJson(res, 200, { authenticated: false, demoMode, accountType: null, redirectTo: '/' });
-  }
-
-  // ---------------- TEMPORARY CLIENT DEMO MODE ENDPOINTS (GATED BY BLENDSY_DEMO_MODE) ----------------
-  if (pathname === '/api/auth/demo-config' && method === 'GET') {
-    const enabled = isDemoModeEnabled();
-    if (!enabled) return sendJson(res, 200, { demoMode: false });
-    ensureDemoAccounts(db);
-    return sendJson(res, 200, {
-      demoMode: true,
-      roles: {
-        admin: { email: DEMO_ACCOUNTS.admin.email },
-        creator: { email: DEMO_ACCOUNTS.creator.email },
-        user: { email: DEMO_ACCOUNTS.user.email },
-      },
-    });
-  }
-
-  if (pathname === '/api/auth/demo-login' && method === 'POST') {
-    if (!isDemoModeEnabled()) {
-      return sendJson(res, 403, { error: 'Demo mode is disabled. Please use standard email and password login.' });
-    }
-    ensureDemoAccounts(db);
-    const b = await readBody(req);
-    const role = String(b.role || '').trim().toLowerCase();
-    const isProd = process.env.NODE_ENV === 'production';
-
-    if (role === 'admin') {
-      const adminRow = db.prepare('SELECT * FROM admin_users WHERE lower(email) = ? AND active = 1').get(DEMO_ACCOUNTS.admin.email);
-      if (!adminRow) return sendJson(res, 500, { error: 'Demo Admin account unavailable.' });
-      revokeUserSession(db, req);
-      revokeAdminSession(db, req);
-      const session = createAdminSession(db, adminRow.id, req);
-      const maxAge = 12 * 60 * 60;
-      res.setHeader('Set-Cookie', [
-        'blendsy_user_sid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0',
-        `blendsy_admin_sid=${encodeURIComponent(session.token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${isProd ? '; Secure' : ''}`,
-      ]);
-      recordAuditLog(db, adminRow, 'CLIENT_DEMO_ADMIN_LOGIN', 'admin_user', adminRow.id, { demoMode: true });
-      const adminPayload = buildAdminClientPayload(db, adminRow);
-      return sendJson(res, 200, {
-        accountType: 'admin',
-        redirectTo: '/admin/dashboard',
-        demoEmail: adminRow.email,
-        admin: adminPayload,
-        user: null,
-      });
-    }
-
-    if (role === 'creator' || role === 'user') {
-      const targetEmail = role === 'creator' ? DEMO_ACCOUNTS.creator.email : DEMO_ACCOUNTS.user.email;
-      const row = db.prepare('SELECT * FROM users WHERE lower(email) = ? AND active = 1').get(targetEmail);
-      if (!row) return sendJson(res, 500, { error: `Demo ${role} account unavailable.` });
-
-      revokeAdminSession(db, req);
-      revokeUserSession(db, req);
-      const session = createUserSession(db, row.id, req);
-      const userMaxAge = 7 * 24 * 60 * 60;
-      res.setHeader('Set-Cookie', [
-        'blendsy_admin_sid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0',
-        `blendsy_user_sid=${encodeURIComponent(session.token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${userMaxAge}${isProd ? '; Secure' : ''}`,
-      ]);
-
-      const prevState = getOrInitUserState(db, row.id);
-      const creatorProfile = role === 'creator' ? resolveVerifiedCreatorForUser(db, row.id) : null;
-      const accountType = creatorProfile ? 'creator' : 'customer';
-      const redirectTo = accountType === 'creator' ? '/creator' : '/';
-      return sendJson(res, 200, {
-        accountType,
-        redirectTo,
-        demoEmail: row.email,
-        user: sanitizeUser({
-          ...row,
-          businessId: row.business_id,
-          business: null,
-          isVerifiedCreator: Boolean(creatorProfile),
-          creatorProfile,
-        }),
-        state: prevState,
-      });
-    }
-
-    return sendJson(res, 400, { error: 'Select a valid demo experience: admin, creator, or user.' });
+    return sendJson(res, 200, { authenticated: false, accountType: null, redirectTo: '/' });
   }
 
   // ---------------- UNIFIED COMMON LOGIN (AUTO-DETECTS ADMIN / CREATOR / B2B / CUSTOMER FROM DB) ----------------

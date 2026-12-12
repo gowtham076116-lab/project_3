@@ -23,6 +23,10 @@ import {
   XCircle,
 } from 'lucide-react';
 import { money } from '../data/catalog';
+import { buildOrderInvoicePath } from '../lib/storagePaths';
+import { getInvoiceSignedUrl } from '../services/storageService';
+import { triggerSheetsSync } from '../services/sheetsSyncService';
+import { invokeEdgeFunction, isSupabaseConfigured } from '../services/supabaseClient';
 import { AnimatedIcon, Empty, Field, PageIntro, ProductArt } from './SharedUI';
 
 export const TRACKING_STAGES = [
@@ -225,18 +229,26 @@ export function CartAndCheckout({
 
   const validateAddress = () => {
     const e = {};
-    const cleanPhone = form.phone.replace(/[\s\-+()]/g, '').replace(/^91(?=\d{10}$)/, '');
-    const cleanPin = form.pin.replace(/\s+/g, '');
-    if (!form.name.trim()) e.name = 'Enter your full name';
+    const cleanPhone = String(form.phone || '').replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '');
+    const cleanPin = String(form.pin || '').replace(/\D/g, '');
+    if (!String(form.name || '').trim()) e.name = 'Enter your full name';
     if (!/^\d{10}$/.test(cleanPhone)) e.phone = 'Enter a valid 10-digit mobile number (e.g. 9845012345)';
-    if (!form.address.trim()) e.address = 'Enter your delivery address';
-    if (!form.city.trim()) e.city = 'Enter your city';
+    if (!String(form.address || '').trim()) e.address = 'Enter your delivery address';
+    if (!String(form.city || '').trim()) e.city = 'Enter your city';
     if (!/^\d{6}$/.test(cleanPin)) e.pin = 'Enter a valid 6-digit PIN code (e.g. 560038)';
     setErrors(e);
-    if (Object.keys(e).length === 0 && (cleanPhone !== form.phone || cleanPin !== form.pin)) {
+    const firstErr = Object.values(e)[0];
+    if (firstErr) {
+      setToast?.(firstErr);
+      window.setTimeout(() => {
+        document.querySelector('.field.has-error')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 40);
+      return false;
+    }
+    if (cleanPhone !== form.phone || cleanPin !== form.pin) {
       setForm((prev) => ({ ...prev, phone: cleanPhone, pin: cleanPin }));
     }
-    return Object.keys(e).length === 0;
+    return true;
   };
 
   const saveOrUpdateCurrentAddress = () => {
@@ -320,12 +332,14 @@ export function CartAndCheckout({
         deliveryOption,
         paymentMethod: maskedMethod,
         paymentState: modeOutcome === 'pending' ? 'To Pay' : 'Confirmed',
+        couponCode: appliedCoupon,
         discount,
         gstTax,
         deliveryFee: pricedItems.length ? deliveryFee : 0,
         total: finalPayable,
         unpricedCount,
       });
+      triggerSheetsSync('order_placed');
       setLastOrder(order);
       setLastOrderSnapshot(snapshot);
       setPayOutcome(modeOutcome);
@@ -561,19 +575,26 @@ export function CartAndCheckout({
           { num: 3, label: '3. Confirmation' },
         ].map(({ num, label }) => {
           const canJumpBack = num === 1 && step === 2 && !submitting;
+          const canAdvanceToPay = num === 2 && step === 1 && !submitting && availableItems.length > 0;
+          const clickable = canJumpBack || canAdvanceToPay;
           return (
             <button
               key={label}
               type="button"
-              disabled={!canJumpBack}
+              disabled={!clickable}
               onClick={() => {
-                if (canJumpBack) setStep(1);
+                if (canJumpBack) {
+                  setStep(1);
+                } else if (canAdvanceToPay && saveOrUpdateCurrentAddress()) {
+                  setPayOutcome('idle');
+                  setStep(2);
+                }
               }}
               className={`checkout-step ${
                 step === num ? 'active' : step > num ? 'done' : ''
               }`}
               style={{
-                cursor: canJumpBack ? 'pointer' : 'default',
+                cursor: clickable ? 'pointer' : 'default',
                 fontFamily: 'inherit',
                 textAlign: 'center',
               }}
@@ -739,14 +760,22 @@ export function CartAndCheckout({
                       label="Full name *"
                       placeholder="Your name"
                       value={form.name}
-                      onChange={(v) => setForm({ ...form, name: v })}
+                      onChange={(v) => {
+                        setForm({ ...form, name: v });
+                        if (errors.name) setErrors((prev) => ({ ...prev, name: '' }));
+                      }}
                       error={errors.name}
                     />
                     <Field
                       label="Phone number *"
+                      type="tel"
                       placeholder="10-digit mobile number"
                       value={form.phone}
-                      onChange={(v) => setForm({ ...form, phone: v })}
+                      onChange={(v) => {
+                        const digits = String(v || '').replace(/\D/g, '').slice(0, 10);
+                        setForm({ ...form, phone: digits });
+                        if (errors.phone) setErrors((prev) => ({ ...prev, phone: '' }));
+                      }}
                       error={errors.phone}
                     />
                     <Field
@@ -760,14 +789,21 @@ export function CartAndCheckout({
                       label="City *"
                       placeholder="City"
                       value={form.city}
-                      onChange={(v) => setForm({ ...form, city: v })}
+                      onChange={(v) => {
+                        setForm({ ...form, city: v });
+                        if (errors.city) setErrors((prev) => ({ ...prev, city: '' }));
+                      }}
                       error={errors.city}
                     />
                     <Field
                       label="PIN code *"
                       placeholder="6-digit PIN code"
                       value={form.pin}
-                      onChange={(v) => setForm({ ...form, pin: v })}
+                      onChange={(v) => {
+                        const digits = String(v || '').replace(/\D/g, '').slice(0, 6);
+                        setForm({ ...form, pin: digits });
+                        if (errors.pin) setErrors((prev) => ({ ...prev, pin: '' }));
+                      }}
                       error={errors.pin}
                     />
                     <div className={`field wide ${errors.address ? 'has-error' : ''}`}>
@@ -1296,18 +1332,22 @@ export function OrdersPage({
   const selectedOrder = orders.find((o) => o.id === selectedOrderId) || null;
 
   const updateOrder = (id, patch) => {
-    const next = orders.map((o) => (o.id === id ? { ...o, ...patch } : o));
-    setOrders(next);
-    localStorage.setItem('blendsy-orders', JSON.stringify(next));
+    setOrders((prev) => {
+      const next = (prev || []).map((o) => (o.id === id ? { ...o, ...patch } : o));
+      localStorage.setItem('blendsy-orders', JSON.stringify(next));
+      return next;
+    });
   };
 
   const getCategoryTab = (o) => {
-    if (o.cancelled) return 'Cancelled';
-    if (o.returnStatus) return 'Returned / Refunded';
-    if (o.paymentState === 'To Pay') return 'To Pay';
+    const statusText = String(o.deliveryStatus || o.status || '');
+    const payText = String(o.paymentStatus || '');
+    if (o.cancelled || /cancel/i.test(statusText) || /cancel/i.test(payText)) return 'Cancelled';
+    if (o.returnStatus || /return|refund/i.test(statusText) || /refund/i.test(payText)) return 'Returned / Refunded';
+    if (o.paymentState === 'To Pay' || /pending|to pay|unpaid|cod_pending/i.test(payText)) return 'To Pay';
     const st = o.trackingStep ?? 1;
-    if (st >= 6) return 'Delivered';
-    if (st >= 4) return 'Shipped';
+    if (st >= 6 || /deliver/i.test(statusText)) return 'Delivered';
+    if (st >= 4 || /ship|out for/i.test(statusText)) return 'Shipped';
     return 'Processing';
   };
 
@@ -1330,46 +1370,95 @@ export function OrdersPage({
     setToast(`Simulated tracking updated: ${stageName}`);
   };
 
-  const confirmCancel = () => {
+  const confirmCancel = async () => {
     if (!cancelTarget) return;
     if ((cancelTarget.trackingStep || 0) >= 4) {
       setToast('Shipped or delivered orders cannot be cancelled here. Contact support.');
       setCancelTarget(null);
       return;
     }
+    const targetId = cancelTarget.id;
+    const reasonText = cancelNote ? `${cancelReason} — ${cancelNote}` : cancelReason;
     const refundStatus =
       cancelTarget.paymentMethod === 'Cash on Delivery'
         ? 'No refund needed (COD)'
-        : 'Refund Initiated (Demo)';
-    updateOrder(cancelTarget.id, {
+        : 'Refund Initiated';
+
+    if (isSupabaseConfigured()) {
+      try {
+        await invokeEdgeFunction(`checkout-order/orders/${encodeURIComponent(targetId)}/cancel`, {
+          method: 'POST',
+          body: { reason: reasonText },
+        });
+        triggerSheetsSync('order_cancelled');
+      } catch (err) {
+        setToast(err.message || 'Could not cancel order.');
+        setCancelTarget(null);
+        return;
+      }
+    }
+
+    updateOrder(targetId, {
       cancelled: true,
       cancelReason,
       cancelNote,
       refundStatus,
       deliveryStatus: 'Cancelled',
-      status: 'Cancelled by customer',
+      status: 'Cancelled',
     });
-    pushNotification?.(`Order ${cancelTarget.id} cancelled (${refundStatus}).`);
-    setToast(`Order ${cancelTarget.id} cancelled.`);
+    pushNotification?.(`Order ${targetId} cancelled (${refundStatus}).`);
+    setToast(`Order ${targetId} cancelled.`);
     setCancelTarget(null);
     setCancelNote('');
   };
 
-  const confirmReturn = () => {
+  const confirmReturn = async () => {
     if (!returnTarget) return;
-    updateOrder(returnTarget.id, {
+    const targetId = returnTarget.id;
+    const reasonText = returnEvidence ? `${returnReason} (${returnEvidence})` : returnReason;
+    if (isSupabaseConfigured()) {
+      try {
+        await invokeEdgeFunction(`checkout-order/orders/${encodeURIComponent(targetId)}/return`, {
+          method: 'POST',
+          body: { reason: reasonText },
+        });
+        triggerSheetsSync('order_return_requested');
+      } catch (err) {
+        setToast(err?.message || 'Could not submit return request.');
+        setReturnTarget(null);
+        return;
+      }
+    }
+    updateOrder(targetId, {
       returnStatus: 'Return Requested',
       returnReason,
       returnEvidence,
       refundStatus: 'Pending Quality Check',
       deliveryStatus: 'Return Requested',
+      status: 'Return Requested',
     });
-    pushNotification?.(`Return requested for order ${returnTarget.id}.`);
-    setToast(`Return request submitted for ${returnTarget.id}.`);
+    pushNotification?.(`Return requested for order ${targetId}.`);
+    setToast(`Return request submitted for ${targetId}.`);
     setReturnTarget(null);
+    setReturnEvidence('');
   };
 
-  const downloadInvoice = (order) => {
+  const downloadInvoice = async (order) => {
+    const invoicePath = order.invoice_storage_path || order.invoiceStoragePath || '';
+
+    if (invoicePath) {
+      try {
+        const signedUrl = await getInvoiceSignedUrl(invoicePath, 3600);
+        if (signedUrl) {
+          window.open(signedUrl, '_blank', 'noopener,noreferrer');
+          setToast('GST invoice PDF opened.');
+          return;
+        }
+      } catch {
+        // Fall back to local invoice summary if no PDF is uploaded yet
+      }
+    }
+
     const lines = [
       `BLENDSY — ORDER INVOICE (DEMO)`,
       `Order ID: ${order.id}`,
@@ -1377,7 +1466,7 @@ export function OrdersPage({
       `Payment Method: ${order.paymentMethod || 'Demo'}`,
       `Status: ${order.status}`,
       `----------------------------------------`,
-      ...order.items.map(
+      ...(order.items || []).map(
         (it) =>
           `${it.name} x ${it.qty} (${it.unit || '100 g'}) - ${
             Number(it.price) > 0 ? money(it.price * it.qty) : 'Pending quote'
@@ -1495,7 +1584,7 @@ export function OrdersPage({
         <div className="form-card" style={{ maxWidth: '100%' }}>
           <h3>Order Details &amp; Actions</h3>
           <div className="order-items-table">
-            {selectedOrder.items.map((it, idx) => (
+            {(selectedOrder.items || []).map((it, idx) => (
               <div className="order-item-row" key={idx}>
                 <ProductArt product={it} />
                 <div>
@@ -1685,7 +1774,8 @@ export function OrdersPage({
       {filteredOrders.length ? (
         <div className="orders-list">
           {filteredOrders.map((o) => {
-            const firstItem = o.items[0];
+            const safeItems = Array.isArray(o.items) ? o.items : [];
+            const firstItem = safeItems[0] || { name: 'Blendsy Order', unit: '100 g', qty: 1 };
             return (
               <article className="order-card" key={o.id}>
                 <div className="order-card-main">
@@ -1696,10 +1786,10 @@ export function OrdersPage({
                     <span className="eyebrow num-tabular">{o.id}</span>
                     <h3>
                       {firstItem?.name}
-                      {o.items.length > 1 ? ` + ${o.items.length - 1} more` : ''}
+                      {safeItems.length > 1 ? ` + ${safeItems.length - 1} more` : ''}
                     </h3>
                     <span className="muted tiny num-tabular">
-                      {firstItem?.unit || '100 g'} · Qty: {o.items.reduce((s, x) => s + x.qty, 0)}{' '}
+                      {firstItem?.unit || '100 g'} · Qty: {safeItems.reduce((s, x) => s + Number(x.qty || 1), 0)}{' '}
                       · Placed {o.date} · {o.unpricedCount > 0 ? 'Pending price' : money(o.total)}
                     </span>
                     <div className="order-badges">

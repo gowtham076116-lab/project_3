@@ -29,6 +29,9 @@ import {
 } from 'lucide-react';
 import { money } from '../data/catalog';
 import { Empty, Field, PageIntro } from './SharedUI';
+import { invokeEdgeFunction, isSupabaseConfigured } from '../services/supabaseClient';
+import { triggerSheetsSync } from '../services/sheetsSyncService';
+import { uploadProductImage, uploadUserAvatar } from '../services/storageService';
 
 export const CREATOR_NAV_SECTIONS = [
   'Creator Dashboard',
@@ -230,9 +233,14 @@ export function CreatorStudioWorkspace({
         qs.set('startDate', s);
         qs.set('endDate', e);
       }
-      const res = await fetch(`/api/creator/workspace?${qs.toString()}`, { credentials: 'include' });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) {
+      let data = null;
+      if (isSupabaseConfigured()) {
+        data = await invokeEdgeFunction(`creator-studio/workspace?${qs.toString()}`, { method: 'GET' });
+      } else {
+        const res = await fetch(`/api/creator/workspace?${qs.toString()}`, { credentials: 'include' });
+        if (res.ok) data = await res.json().catch(() => ({}));
+      }
+      if (data) {
         setWorkspace(data);
         setAnalytics(data.analytics);
         setProfileForm({
@@ -241,7 +249,7 @@ export function CreatorStudioWorkspace({
           location: data.creator?.location || '',
           bio: data.creator?.bio || '',
           socialLinks: data.creator?.social_links || '',
-          avatar: data.creator?.avatar || '/products/image-10.jpg',
+          avatar: data.creator?.avatar || data.creator?.avatar_url || '/products/image-10.jpg',
         });
       }
     } finally {
@@ -255,18 +263,47 @@ export function CreatorStudioWorkspace({
 
   if (!user || !user.isVerifiedCreator) {
     return (
-      <CreatorAccessRestrictedGuard
-        user={user}
-        onRequireAuth={onRequireAuth}
-        onInviteAccepted={onInviteAccepted}
-        goHome={goHome}
-        setToast={setToast}
-      />
+      <div className="form-card" style={{ maxWidth: 560, margin: '36px auto', textAlign: 'center', padding: 34 }}>
+        <span className="eyebrow">CREATOR STUDIO</span>
+        <h2 style={{ margin: '6px 0 10px' }}>Join as a Blendsy Creator</h2>
+        <p className="muted" style={{ marginBottom: 20 }}>
+          Complete the quick Creator registration form to unlock the Creator workspace tab between D2C and B2B.
+        </p>
+        <div style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() => onNavigateSection?.('Creator registration')}
+          >
+            Fill Join as Creator Form
+          </button>
+          <button type="button" className="btn light" onClick={goHome}>
+            Return to D2C Storefront
+          </button>
+        </div>
+      </div>
     );
   }
 
   const handleMediaUpload = async (file, kind) => {
     if (!file) return;
+    if (isSupabaseConfigured() && (kind === 'image' || kind === 'avatar')) {
+      try {
+        const res =
+          kind === 'avatar'
+            ? await uploadUserAvatar(file, { userId: user?.id || 'creator' })
+            : await uploadProductImage(file, { folder: 'creators' });
+        if (kind === 'image') {
+          setForm((f) => ({ ...f, images: [res.url, ...f.images.filter((i) => i !== '/products/garam masala.png')] }));
+        } else {
+          setProfileForm((p) => ({ ...p, avatar: res.url }));
+        }
+        setToast?.('Media uploaded successfully.');
+      } catch (err) {
+        setToast?.(err.message || 'Upload failed.');
+      }
+      return;
+    }
     const reader = new FileReader();
     reader.onload = async () => {
       try {
@@ -325,6 +362,11 @@ export function CreatorStudioWorkspace({
       setToast?.('Product name is required.');
       return;
     }
+    const parsedPrice = Number(form.suggestedPrice);
+    if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
+      setToast?.('Enter a valid suggested price greater than ₹0.');
+      return;
+    }
     setSaving(true);
     try {
       const payload = {
@@ -344,16 +386,21 @@ export function CreatorStudioWorkspace({
         submitForApproval: !saveAsDraft,
         resubmit: Boolean(editingId && editingStatus === 'Changes Requested' && !saveAsDraft),
       };
-      const url = editingId ? `/api/creator/products/${editingId}` : '/api/creator/products';
       const method = editingId ? 'PATCH' : 'POST';
-      const res = await fetch(url, {
-        method,
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Could not save product.');
+      if (isSupabaseConfigured()) {
+        const ep = editingId ? `creator-studio/products/${editingId}` : 'creator-studio/products';
+        await invokeEdgeFunction(ep, { method, body: payload });
+      } else {
+        const url = editingId ? `/api/creator/products/${editingId}` : '/api/creator/products';
+        const res = await fetch(url, {
+          method,
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || 'Could not save product.');
+      }
       setToast?.(
         saveAsDraft
           ? 'Product saved as Draft.'
@@ -365,9 +412,41 @@ export function CreatorStudioWorkspace({
       setEditingStatus('');
       setForm(EMPTY_FORM);
       await loadWorkspace();
-      goSec('Product Submissions');
+      goSec(saveAsDraft ? 'My Products' : 'Product Submissions');
     } catch (err) {
       setToast?.(err.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const submitExistingToAdmin = async (sub) => {
+    if (!sub?.id) return;
+    setSaving(true);
+    try {
+      const payload = {
+        submitForApproval: true,
+        resubmit: sub.status === 'Changes Requested',
+      };
+      if (isSupabaseConfigured()) {
+        await invokeEdgeFunction(`creator-studio/products/${sub.id}`, {
+          method: 'PATCH',
+          body: payload,
+        });
+      } else {
+        const res = await fetch(`/api/creator/products/${sub.id}`, {
+          method: 'PATCH',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || 'Could not submit product to Admin.');
+      }
+      setToast?.(`"${sub.name}" sent directly to Admin for approval!`);
+      await loadWorkspace();
+    } catch (err) {
+      setToast?.(err.message || 'Could not submit product to Admin.');
     } finally {
       setSaving(false);
     }
@@ -376,52 +455,129 @@ export function CreatorStudioWorkspace({
   const createCollection = async (e) => {
     e.preventDefault();
     if (!collForm.title.trim()) return;
-    const res = await fetch('/api/creator/collections', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(collForm),
-    });
-    if (res.ok) {
+    try {
+      if (isSupabaseConfigured()) {
+        await invokeEdgeFunction('creator-studio/collections', { method: 'POST', body: collForm });
+      } else {
+        const res = await fetch('/api/creator/collections', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(collForm),
+        });
+        if (!res.ok) throw new Error('Could not create collection.');
+      }
       setCollForm({ title: '', description: '' });
       setToast?.('Creator collection created.');
       loadWorkspace();
+    } catch (err) {
+      setToast?.(err.message || 'Could not create collection.');
     }
   };
 
   const deleteCollection = async (id) => {
-    await fetch(`/api/creator/collections/${id}`, { method: 'DELETE', credentials: 'include' });
-    setToast?.('Collection removed.');
-    loadWorkspace();
+    try {
+      if (isSupabaseConfigured()) {
+        await invokeEdgeFunction(`creator-studio/collections/${id}`, { method: 'DELETE' });
+      } else {
+        await fetch(`/api/creator/collections/${id}`, { method: 'DELETE', credentials: 'include' });
+      }
+      setToast?.('Collection removed.');
+      loadWorkspace();
+    } catch (err) {
+      setToast?.(err.message || 'Could not remove collection.');
+    }
   };
 
   const createCampaign = async (e) => {
     e.preventDefault();
     if (!campForm.title.trim()) return;
-    const res = await fetch('/api/creator/campaigns', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(campForm),
-    });
-    if (res.ok) {
+    try {
+      if (isSupabaseConfigured()) {
+        await invokeEdgeFunction('creator-studio/campaigns', { method: 'POST', body: campForm });
+      } else {
+        const res = await fetch('/api/creator/campaigns', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(campForm),
+        });
+        if (!res.ok) throw new Error('Could not launch campaign.');
+      }
       setCampForm({ title: '', campaignType: 'Seasonal Drop', discountCode: '', startsAt: '', endsAt: '' });
       setToast?.('Creator campaign launched.');
       loadWorkspace();
+    } catch (err) {
+      setToast?.(err.message || 'Could not launch campaign.');
+    }
+  };
+
+  const toggleCampaignStatus = async (cp) => {
+    if (!cp?.id) return;
+    const nextStatus = cp.status === 'Active' ? 'Paused' : 'Active';
+    try {
+      if (isSupabaseConfigured()) {
+        await invokeEdgeFunction(`creator-studio/campaigns/${cp.id}`, {
+          method: 'PATCH',
+          body: { status: nextStatus },
+        });
+      }
+      setToast?.(`Campaign "${cp.title}" set to ${nextStatus}.`);
+      loadWorkspace();
+    } catch (err) {
+      setToast?.(err.message || 'Could not update campaign.');
+    }
+  };
+
+  const deleteCampaign = async (id) => {
+    try {
+      if (isSupabaseConfigured()) {
+        await invokeEdgeFunction(`creator-studio/campaigns/${id}`, { method: 'DELETE' });
+      }
+      setToast?.('Campaign removed.');
+      loadWorkspace();
+    } catch (err) {
+      setToast?.(err.message || 'Could not remove campaign.');
+    }
+  };
+
+  const markNotificationsRead = async (id = null) => {
+    try {
+      if (isSupabaseConfigured()) {
+        await invokeEdgeFunction('creator-studio/notifications/read', {
+          method: 'POST',
+          body: id ? { id } : { markAll: true },
+        });
+      }
+      setToast?.(id ? 'Notification marked as read.' : 'All notifications marked as read.');
+      loadWorkspace();
+    } catch (err) {
+      setToast?.(err.message || 'Could not update notifications.');
     }
   };
 
   const saveProfile = async (e) => {
     e.preventDefault();
-    const res = await fetch('/api/creator/profile', {
-      method: 'PATCH',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(profileForm),
-    });
-    if (res.ok) {
+    try {
+      if (isSupabaseConfigured()) {
+        await invokeEdgeFunction('creator-studio/profile', {
+          method: 'PATCH',
+          body: { ...profileForm, avatarUrl: profileForm.avatar },
+        });
+        triggerSheetsSync('creator_profile_updated');
+      } else {
+        const res = await fetch('/api/creator/profile', {
+          method: 'PATCH',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(profileForm),
+        });
+        if (!res.ok) throw new Error('Could not update creator profile.');
+      }
       setToast?.('Creator profile updated.');
       loadWorkspace();
+    } catch (err) {
+      setToast?.(err.message || 'Could not update creator profile.');
     }
   };
 
@@ -436,6 +592,7 @@ export function CreatorStudioWorkspace({
   const ov = analytics?.overview || { views: 0, uniqueVisitors: 0, returningVisitors: 0, clicks: 0, addToCarts: 0, purchases: 0, conversionRate: 0, revenue: 0, engagementTotal: 0, growth: { viewsPct: 0, visitorsPct: 0, revenuePct: 0 } };
   const comm = analytics?.commissions || { totalEarned: 0, pendingPayouts: 0, completedPayouts: 0, records: [] };
   const prodStats = analytics?.products || [];
+  const userResponses = workspace?.userResponses || { reviews: [], messages: [], totalResponses: 0, avgRating: null };
 
   return (
     <div className="creator-workspace-root" style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
@@ -643,99 +800,339 @@ export function CreatorStudioWorkspace({
         </div>
       )}
 
-      {/* SECTION 3 & 4: MY PRODUCTS / PRODUCT SUBMISSIONS */}
-      {(section === 'My Products' || section === 'Product Submissions') && (
+      {/* SECTION 3: MY PRODUCTS — Lists all added creator products with concise descriptions & status */}
+      {section === 'My Products' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          {(() => {
-            const list = section === 'My Products' ? publishedSubs : submissions;
-            if (list.length === 0) {
-              return (
-                <Empty
-                  title={section === 'My Products' ? 'No published products yet' : 'No product submissions yet'}
-                  desc="Submit a new spice blend from Add Product to get started."
-                  action="Add New Product"
-                  onAction={startNewProduct}
-                />
-              );
-            }
-            return list.map((s) => (
+          {submissions.length === 0 ? (
+            <Empty
+              title="No products added yet"
+              desc="Add your spice blend from Add Product to list it here."
+              action="Add New Product"
+              onAction={startNewProduct}
+            />
+          ) : (
+            submissions.map((s) => (
               <article key={s.id} className="form-card" style={{ margin: 0, padding: 18 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 12 }}>
-                  <div style={{ display: 'flex', gap: 14, alignItems: 'flex-start' }}>
-                    <img src={s.images?.[0] || '/products/garam masala.png'} alt={s.name} style={{ width: 68, height: 68, borderRadius: 10, objectFit: 'cover', border: '1px solid #eadfd1' }} />
-                    <div>
+                  <div style={{ display: 'flex', gap: 14, alignItems: 'flex-start', flex: 1, minWidth: 240 }}>
+                    <img
+                      src={s.images?.[0] || '/products/garam masala.png'}
+                      alt={s.name}
+                      style={{ width: 68, height: 68, borderRadius: 10, objectFit: 'cover', border: '1px solid #eadfd1' }}
+                    />
+                    <div style={{ flex: 1 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         <h3 style={{ margin: 0, fontSize: 17 }}>{s.name}</h3>
-                        <span className="pill-badge" style={statusBadgeStyle(s.status)}>{s.status}</span>
+                        <span className="pill-badge" style={statusBadgeStyle(s.status)}>
+                          {['Approved', 'Published'].includes(s.status) ? `✓ ${s.status}` : s.status}
+                        </span>
                       </div>
                       <div className="muted tiny" style={{ marginTop: 4 }}>
                         {s.category} · Suggested: <strong>{money(s.suggestedPrice)}</strong>
                         {s.approvedPrice != null && ` · Store Price: ${money(s.approvedPrice)}`}
                         {s.publishedProductId && ` · Live Catalogue #${s.publishedProductId}`}
                       </div>
-                      <p className="muted" style={{ margin: '6px 0 0', fontSize: 13 }}>{s.description}</p>
+                      <p className="muted" style={{ margin: '6px 0 0', fontSize: 13 }}>
+                        {s.description || 'No description added yet.'}
+                      </p>
+                      {(s.usp || (s.ingredients || []).length > 0) && (
+                        <div className="muted tiny" style={{ marginTop: 6 }}>
+                          {s.usp ? <span><strong>USP:</strong> {s.usp}</span> : null}
+                          {s.usp && (s.ingredients || []).length > 0 ? ' · ' : ''}
+                          {(s.ingredients || []).length > 0 ? (
+                            <span><strong>Key Ingredients:</strong> {s.ingredients.slice(0, 5).join(', ')}</span>
+                          ) : null}
+                        </div>
+                      )}
                     </div>
                   </div>
-                  {['Draft', 'Changes Requested'].includes(s.status) && (
-                    <button type="button" className="btn primary sm" onClick={() => startEditSubmission(s)}>
-                      <Edit3 size={14} /> {s.status === 'Changes Requested' ? 'Fix & Resubmit' : 'Edit Draft'}
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button type="button" className="btn light sm" onClick={() => goSec('Product Submissions')}>
+                      View Full Details
                     </button>
-                  )}
+                    {['Draft', 'Changes Requested'].includes(s.status) && (
+                      <button type="button" className="btn primary sm" onClick={() => startEditSubmission(s)}>
+                        <Edit3 size={14} /> {s.status === 'Changes Requested' ? 'Fix & Resubmit' : 'Edit Draft'}
+                      </button>
+                    )}
+                  </div>
                 </div>
-
-                {s.adminFeedback && (
-                  <div style={{ marginTop: 12, padding: '10px 12px', borderRadius: 8, background: '#fff7eb', border: '1px solid #f2d5a7', fontSize: 13, color: '#8a4b08', display: 'flex', gap: 8 }}>
-                    <AlertCircle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
-                    <div><strong>Admin Feedback:</strong> {s.adminFeedback}</div>
-                  </div>
-                )}
-                {s.rejectionReason && (
-                  <div style={{ marginTop: 12, padding: '10px 12px', borderRadius: 8, background: '#fdeae6', border: '1px solid #f5c2b8', fontSize: 13, color: '#a62b1c' }}>
-                    <strong>Rejection Reason:</strong> {s.rejectionReason}
-                  </div>
-                )}
               </article>
-            ));
-          })()}
+            ))
+          )}
         </div>
       )}
 
-      {/* SECTION 5: PRODUCT PERFORMANCE */}
-      {section === 'Product Performance' && (
-        <div className="form-card" style={{ margin: 0, padding: 20 }}>
-          <h3 style={{ margin: '0 0 12px' }}>Product-Level Views, Conversions & Revenue</h3>
-          {prodStats.length === 0 ? (
-            <p className="muted">No published creator products yet.</p>
+      {/* SECTION 4: PRODUCT SUBMISSIONS — Full product details, direct Submit to Admin, & live Admin Approval status */}
+      {section === 'Product Submissions' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {submissions.length === 0 ? (
+            <Empty
+              title="No product submissions yet"
+              desc="Add a spice blend from Add Product, review full details here, and submit directly to Admin."
+              action="Add New Product"
+              onAction={startNewProduct}
+            />
           ) : (
-            <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-                <thead>
-                  <tr style={{ borderBottom: '1px solid #eadfd1', textAlign: 'left' }}>
-                    <th style={{ padding: '8px 6px' }}>Product</th>
-                    <th style={{ padding: '8px 6px' }}>Views</th>
-                    <th style={{ padding: '8px 6px' }}>Clicks</th>
-                    <th style={{ padding: '8px 6px' }}>Add to Cart</th>
-                    <th style={{ padding: '8px 6px' }}>Sales</th>
-                    <th style={{ padding: '8px 6px' }}>Revenue</th>
-                    <th style={{ padding: '8px 6px' }}>Conv. Rate</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {prodStats.map((p) => (
-                    <tr key={p.productId} style={{ borderBottom: '1px solid #f3ece2' }}>
-                      <td style={{ padding: '9px 6px', fontWeight: 600 }}>{p.name}</td>
-                      <td style={{ padding: '9px 6px' }}>{p.views}</td>
-                      <td style={{ padding: '9px 6px' }}>{p.clicks}</td>
-                      <td style={{ padding: '9px 6px' }}>{p.addToCarts}</td>
-                      <td style={{ padding: '9px 6px' }}>{p.sales}</td>
-                      <td style={{ padding: '9px 6px', fontWeight: 600 }}>{money(p.revenue)}</td>
-                      <td style={{ padding: '9px 6px' }}>{p.conversionRate}%</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            submissions.map((s) => {
+              const isApproved = ['Approved', 'Published'].includes(s.status);
+              const canSubmit = ['Draft', 'Changes Requested'].includes(s.status);
+              return (
+                <article key={s.id} className="form-card" style={{ margin: 0, padding: 20 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 12 }}>
+                    <div style={{ display: 'flex', gap: 14, alignItems: 'flex-start', flex: 1, minWidth: 260 }}>
+                      <img
+                        src={s.images?.[0] || '/products/garam masala.png'}
+                        alt={s.name}
+                        style={{ width: 76, height: 76, borderRadius: 10, objectFit: 'cover', border: '1px solid #eadfd1' }}
+                      />
+                      <div style={{ flex: 1 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <h3 style={{ margin: 0, fontSize: 18 }}>{s.name}</h3>
+                          <span className="pill-badge" style={statusBadgeStyle(s.status)}>
+                            {isApproved ? `✓ Approved (${s.status})` : s.status}
+                          </span>
+                        </div>
+                        <div className="muted tiny" style={{ marginTop: 4 }}>
+                          {s.category} · Suggested Price: <strong>{money(s.suggestedPrice)}</strong>
+                          {s.approvedPrice != null && ` · Approved Store Price: ${money(s.approvedPrice)}`}
+                          {s.publishedProductId && ` · Live Catalogue #${s.publishedProductId}`}
+                        </div>
+                        <p style={{ margin: '8px 0 0', fontSize: 13.5 }}>{s.description || 'No description provided.'}</p>
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                      {canSubmit && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn light sm"
+                            disabled={saving}
+                            onClick={() => startEditSubmission(s)}
+                          >
+                            <Edit3 size={14} /> Edit
+                          </button>
+                          <button
+                            type="button"
+                            className="btn primary sm"
+                            disabled={saving}
+                            onClick={() => submitExistingToAdmin(s)}
+                          >
+                            <Send size={14} /> {s.status === 'Changes Requested' ? 'Resubmit to Admin' : 'Submit to Admin'}
+                          </button>
+                        </>
+                      )}
+                      {s.status === 'Submitted' && (
+                        <span className="muted tiny" style={{ fontWeight: 600 }}>
+                          Sent to Admin · Awaiting Approval
+                        </span>
+                      )}
+                      {isApproved && (
+                        <span className="pill-badge" style={statusBadgeStyle('Published')}>
+                          ✓ Admin Approved
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                      gap: 12,
+                      marginTop: 14,
+                      paddingTop: 14,
+                      borderTop: '1px solid #f0e6d8',
+                      fontSize: 13,
+                    }}
+                  >
+                    <div>
+                      <div className="muted tiny" style={{ fontWeight: 700, textTransform: 'uppercase' }}>Ingredients</div>
+                      <div style={{ marginTop: 3 }}>
+                        {(s.ingredients || []).length > 0 ? s.ingredients.join(', ') : '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="muted tiny" style={{ fontWeight: 700, textTransform: 'uppercase' }}>Packaging &amp; Variants</div>
+                      <div style={{ marginTop: 3 }}>
+                        {(s.variants || []).length > 0
+                          ? s.variants.map((v) => `${v.pack || v.label || v.pack_label || 'Pack'}: ${money(v.price)}`).join(' · ')
+                          : `Standard pack: ${money(s.suggestedPrice)}`}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="muted tiny" style={{ fontWeight: 700, textTransform: 'uppercase' }}>Product Benefits</div>
+                      <div style={{ marginTop: 3 }}>
+                        {(s.benefits || []).length > 0 ? s.benefits.join(' · ') : '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="muted tiny" style={{ fontWeight: 700, textTransform: 'uppercase' }}>Recipe Suggestions</div>
+                      <div style={{ marginTop: 3 }}>
+                        {(s.recipeSuggestions || []).length > 0 ? s.recipeSuggestions.join(' · ') : '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="muted tiny" style={{ fontWeight: 700, textTransform: 'uppercase' }}>Unique Selling Proposition (USP)</div>
+                      <div style={{ marginTop: 3 }}>{s.usp || '—'}</div>
+                    </div>
+                    <div>
+                      <div className="muted tiny" style={{ fontWeight: 700, textTransform: 'uppercase' }}>Creator Notes</div>
+                      <div style={{ marginTop: 3 }}>{s.creatorNotes || '—'}</div>
+                    </div>
+                  </div>
+
+                  {(s.history || []).length > 0 && (
+                    <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid #f2ebe1' }}>
+                      <div className="muted tiny" style={{ fontWeight: 700, textTransform: 'uppercase', marginBottom: 6 }}>
+                        Submission &amp; Approval Timeline
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        {s.history.map((h) => (
+                          <div key={h.id} className="muted tiny" style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                            <span>
+                              <strong>{h.to_status}</strong> ({h.actor_type}) {h.comment ? `— ${h.comment}` : ''}
+                            </span>
+                            <span>{String(h.created_at || '').slice(0, 10)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {s.adminFeedback && (
+                    <div style={{ marginTop: 12, padding: '10px 12px', borderRadius: 8, background: '#fff7eb', border: '1px solid #f2d5a7', fontSize: 13, color: '#8a4b08', display: 'flex', gap: 8 }}>
+                      <AlertCircle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
+                      <div><strong>Admin Feedback:</strong> {s.adminFeedback}</div>
+                    </div>
+                  )}
+                  {s.rejectionReason && (
+                    <div style={{ marginTop: 12, padding: '10px 12px', borderRadius: 8, background: '#fdeae6', border: '1px solid #f5c2b8', fontSize: 13, color: '#a62b1c' }}>
+                      <strong>Rejection Reason:</strong> {s.rejectionReason}
+                    </div>
+                  )}
+                </article>
+              );
+            })
           )}
+        </div>
+      )}
+
+      {/* SECTION 5: PRODUCT PERFORMANCE — Product Reach & User Responses */}
+      {section === 'Product Performance' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+          <div className="metric-grid">
+            <div className="metric-card tone-juniper">
+              <span><Eye size={13} /> Total Product Reach</span>
+              <b className="num-tabular">{ov.views}</b>
+              <small className="muted tiny">{ov.clicks} clicks · {ov.addToCarts} add-to-carts</small>
+            </div>
+            <div className="metric-card tone-saffron">
+              <span><ShoppingCart size={13} /> Orders &amp; Revenue</span>
+              <b className="num-tabular">{money(ov.revenue)}</b>
+              <small className="muted tiny">{ov.purchases} orders · {ov.conversionRate}% conv. rate</small>
+            </div>
+            <div className="metric-card tone-cardamom">
+              <span><Award size={13} /> User Responses</span>
+              <b className="num-tabular">{userResponses.totalResponses}</b>
+              <small className="muted tiny">
+                {userResponses.reviews.length} reviews · {userResponses.messages.length} enquiries
+              </small>
+            </div>
+            <div className="metric-card tone-sumac">
+              <span><TrendingUp size={13} /> Avg. Customer Rating</span>
+              <b className="num-tabular">{userResponses.avgRating ? `${userResponses.avgRating} / 5` : '—'}</b>
+              <small className="muted tiny">Based on verified product reviews</small>
+            </div>
+          </div>
+
+          <div className="form-card" style={{ margin: 0, padding: 20 }}>
+            <h3 style={{ margin: '0 0 12px' }}>Product-Level Reach, Conversions &amp; Revenue</h3>
+            {prodStats.length === 0 ? (
+              <p className="muted">Add a product to track reach, engagement, and conversions here.</p>
+            ) : (
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+                  <thead>
+                    <tr style={{ borderBottom: '1px solid #eadfd1', textAlign: 'left' }}>
+                      <th style={{ padding: '8px 6px' }}>Product</th>
+                      <th style={{ padding: '8px 6px' }}>Status</th>
+                      <th style={{ padding: '8px 6px' }}>Views (Reach)</th>
+                      <th style={{ padding: '8px 6px' }}>Clicks</th>
+                      <th style={{ padding: '8px 6px' }}>Add to Cart</th>
+                      <th style={{ padding: '8px 6px' }}>Sales</th>
+                      <th style={{ padding: '8px 6px' }}>Revenue</th>
+                      <th style={{ padding: '8px 6px' }}>Conv. Rate</th>
+                      <th style={{ padding: '8px 6px' }}>Rating</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {prodStats.map((p) => (
+                      <tr key={p.productId} style={{ borderBottom: '1px solid #f3ece2' }}>
+                        <td style={{ padding: '9px 6px', fontWeight: 600 }}>{p.name}</td>
+                        <td style={{ padding: '9px 6px' }}>
+                          <span className="pill-badge" style={statusBadgeStyle(p.status || 'Published')}>
+                            {p.status || 'Published'}
+                          </span>
+                        </td>
+                        <td style={{ padding: '9px 6px' }}>{p.views}</td>
+                        <td style={{ padding: '9px 6px' }}>{p.clicks}</td>
+                        <td style={{ padding: '9px 6px' }}>{p.addToCarts}</td>
+                        <td style={{ padding: '9px 6px' }}>{p.sales}</td>
+                        <td style={{ padding: '9px 6px', fontWeight: 600 }}>{money(p.revenue)}</td>
+                        <td style={{ padding: '9px 6px' }}>{p.conversionRate}%</td>
+                        <td style={{ padding: '9px 6px' }}>
+                          {p.avgRating ? `${p.avgRating} ★ (${p.reviewCount})` : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(310px, 1fr))', gap: 18 }}>
+            <div className="form-card" style={{ margin: 0, padding: 20 }}>
+              <h3 style={{ margin: '0 0 12px', fontSize: 16 }}>Customer Reviews &amp; Ratings</h3>
+              {userResponses.reviews.length === 0 ? (
+                <p className="muted" style={{ fontSize: 13 }}>No customer reviews on your products yet.</p>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {userResponses.reviews.map((r) => (
+                    <div key={r.id} style={{ padding: '10px 12px', background: '#faf6f0', borderRadius: 10 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <strong style={{ fontSize: 13.5 }}>{r.productName}</strong>
+                        <span style={{ fontSize: 12.5, fontWeight: 700, color: '#9c5a00' }}>{r.rating} ★</span>
+                      </div>
+                      <p style={{ margin: '4px 0', fontSize: 13 }}>{r.comment}</p>
+                      <div className="muted tiny">By {r.reviewerName} · {String(r.createdAt || '').slice(0, 10)}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="form-card" style={{ margin: 0, padding: 20 }}>
+              <h3 style={{ margin: '0 0 12px', fontSize: 16 }}>Customer Messages &amp; Responses</h3>
+              {userResponses.messages.length === 0 ? (
+                <p className="muted" style={{ fontSize: 13 }}>No customer messages or questions yet.</p>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {userResponses.messages.map((m) => (
+                    <div key={m.id} style={{ padding: '10px 12px', background: '#faf6f0', borderRadius: 10 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <strong style={{ fontSize: 13.5 }}>{m.senderName}</strong>
+                        <span className="muted tiny">{String(m.createdAt || '').slice(0, 10)}</span>
+                      </div>
+                      <p style={{ margin: '4px 0 0', fontSize: 13 }}>{m.message}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
 
@@ -858,12 +1255,39 @@ export function CreatorStudioWorkspace({
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 14 }}>
             {(workspace?.campaigns || []).map((cp) => (
               <div key={cp.id} className="form-card" style={{ margin: 0, padding: 16 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
                   <strong>{cp.title}</strong>
-                  <span className="pill-badge">{cp.status}</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span className="pill-badge" style={statusBadgeStyle(cp.status === 'Active' ? 'Published' : 'Draft')}>
+                      {cp.status}
+                    </span>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title="Delete campaign"
+                      onClick={() => deleteCampaign(cp.id)}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
                 </div>
                 <div className="muted tiny" style={{ marginTop: 6 }}>
                   {cp.campaign_type} {cp.discount_code ? `· Code: ${cp.discount_code}` : ''}
+                </div>
+                {(cp.starts_at || cp.ends_at) && (
+                  <div className="muted tiny" style={{ marginTop: 4 }}>
+                    {cp.starts_at ? String(cp.starts_at).slice(0, 10) : 'Now'} → {cp.ends_at ? String(cp.ends_at).slice(0, 10) : 'Ongoing'}
+                  </div>
+                )}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 10 }}>
+                  <span className="muted tiny">{cp.clicks || 0} clicks · {cp.conversions || 0} conversions</span>
+                  <button
+                    type="button"
+                    className="btn light sm"
+                    onClick={() => toggleCampaignStatus(cp)}
+                  >
+                    {cp.status === 'Active' ? 'Pause' : 'Resume'}
+                  </button>
                 </div>
               </div>
             ))}
@@ -872,60 +1296,106 @@ export function CreatorStudioWorkspace({
       )}
 
       {/* SECTION 9: EARNINGS AND COMMISSIONS */}
-      {section === 'Earnings and Commissions' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-          <div className="metric-grid">
-            <div className="metric-card tone-cardamom"><span>Total Commission Earned</span><b>{money(comm.totalEarned)}</b></div>
-            <div className="metric-card tone-saffron"><span>Pending Payouts</span><b>{money(comm.pendingPayouts)}</b></div>
-            <div className="metric-card tone-juniper"><span>Completed Payouts</span><b>{money(comm.completedPayouts)}</b></div>
-            <div className="metric-card tone-sumac"><span>Commission Rate</span><b>15%</b></div>
-          </div>
-          <div className="form-card" style={{ margin: 0, padding: 20 }}>
-            <h3 style={{ margin: '0 0 12px' }}>Commission Ledger</h3>
-            {comm.records.length === 0 ? (
-              <p className="muted">No commission entries yet. Commissions accrue automatically whenever customers order your published blends.</p>
-            ) : (
-              <div style={{ overflowX: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-                  <thead>
-                    <tr style={{ borderBottom: '1px solid #eadfd1', textAlign: 'left' }}>
-                      <th style={{ padding: 8 }}>Order</th>
-                      <th style={{ padding: 8 }}>Product</th>
-                      <th style={{ padding: 8 }}>Gross Sale</th>
-                      <th style={{ padding: 8 }}>Commission (15%)</th>
-                      <th style={{ padding: 8 }}>Payout Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {comm.records.map((r) => (
-                      <tr key={r.id} style={{ borderBottom: '1px solid #f3ece2' }}>
-                        <td style={{ padding: 8 }}><code>{r.order_id}</code></td>
-                        <td style={{ padding: 8 }}>{r.product_name}</td>
-                        <td style={{ padding: 8 }}>{money(r.gross_amount)}</td>
-                        <td style={{ padding: 8, fontWeight: 700 }}>{money(r.commission_amount)}</td>
-                        <td style={{ padding: 8 }}><span className="pill-badge">{r.payout_status}</span></td>
+      {section === 'Earnings and Commissions' && (() => {
+        const ratePct = Number(comm.commissionRate ?? creator.commission_rate ?? 10);
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+            <div className="metric-grid">
+              <div className="metric-card tone-cardamom"><span>Total Commission Earned</span><b>{money(comm.totalEarned)}</b></div>
+              <div className="metric-card tone-saffron"><span>Pending Payouts</span><b>{money(comm.pendingPayouts)}</b></div>
+              <div className="metric-card tone-juniper"><span>Completed Payouts</span><b>{money(comm.completedPayouts)}</b></div>
+              <div className="metric-card tone-sumac"><span>Commission Rate</span><b>{ratePct}%</b></div>
+            </div>
+            <div className="form-card" style={{ margin: 0, padding: 20 }}>
+              <h3 style={{ margin: '0 0 12px' }}>Commission Ledger</h3>
+              {comm.records.length === 0 ? (
+                <p className="muted">No commission entries yet. Commissions accrue automatically whenever customers order your published blends.</p>
+              ) : (
+                <div style={{ overflowX: 'auto' }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+                    <thead>
+                      <tr style={{ borderBottom: '1px solid #eadfd1', textAlign: 'left' }}>
+                        <th style={{ padding: 8 }}>Order</th>
+                        <th style={{ padding: 8 }}>Product</th>
+                        <th style={{ padding: 8 }}>Gross Sale</th>
+                        <th style={{ padding: 8 }}>Commission ({ratePct}%)</th>
+                        <th style={{ padding: 8 }}>Payout Status</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+                    </thead>
+                    <tbody>
+                      {comm.records.map((r) => (
+                        <tr key={r.id} style={{ borderBottom: '1px solid #f3ece2' }}>
+                          <td style={{ padding: 8 }}><code>{r.order_id}</code></td>
+                          <td style={{ padding: 8 }}>{r.product_name}</td>
+                          <td style={{ padding: 8 }}>{money(r.gross_amount)}</td>
+                          <td style={{ padding: 8, fontWeight: 700 }}>{money(r.commission_amount)}</td>
+                          <td style={{ padding: 8 }}>
+                            <span
+                              className="pill-badge"
+                              style={statusBadgeStyle(r.payout_status === 'Paid' ? 'Published' : 'Submitted')}
+                            >
+                              {r.payout_status}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* SECTION 10: CREATOR NOTIFICATIONS */}
       {section === 'Creator Notifications' && (
         <div className="form-card" style={{ margin: 0, padding: 20 }}>
-          <h3 style={{ margin: '0 0 12px' }}><Bell size={16} style={{ verticalAlign: -2 }} /> Creator Notifications</h3>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 8, flexWrap: 'wrap' }}>
+            <h3 style={{ margin: 0 }}><Bell size={16} style={{ verticalAlign: -2 }} /> Creator Notifications</h3>
+            {(workspace?.notifications || []).some((n) => !n.is_read) && (
+              <button type="button" className="btn light sm" onClick={() => markNotificationsRead()}>
+                Mark all read
+              </button>
+            )}
+          </div>
           {(workspace?.notifications || []).length === 0 ? (
             <p className="muted">You are all caught up — no unread creator alerts.</p>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               {workspace.notifications.map((n) => (
-                <div key={n.id} style={{ padding: 12, borderRadius: 10, background: '#faf6f0', border: '1px solid #eadfd1' }}>
-                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>{n.title}</div>
-                  <div className="muted" style={{ fontSize: 12.5, marginTop: 3 }}>{n.message}</div>
+                <div
+                  key={n.id}
+                  style={{
+                    padding: 12,
+                    borderRadius: 10,
+                    background: n.is_read ? '#faf6f0' : '#fff7eb',
+                    border: `1px solid ${n.is_read ? '#eadfd1' : '#f2d5a7'}`,
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'flex-start',
+                    gap: 10,
+                  }}
+                >
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span style={{ fontWeight: 700, fontSize: 13.5 }}>{n.title}</span>
+                      {!n.is_read && <span className="pill-badge" style={statusBadgeStyle('Submitted')}>New</span>}
+                    </div>
+                    <div className="muted" style={{ fontSize: 12.5, marginTop: 3 }}>
+                      {n.description || n.message || ''}
+                    </div>
+                    {n.created_at && (
+                      <div className="muted tiny" style={{ marginTop: 4 }}>
+                        {String(n.created_at).slice(0, 10)}
+                      </div>
+                    )}
+                  </div>
+                  {!n.is_read && (
+                    <button type="button" className="text-link" onClick={() => markNotificationsRead(n.id)}>
+                      Mark read
+                    </button>
+                  )}
                 </div>
               ))}
             </div>

@@ -8,6 +8,7 @@ import {
   X,
 } from 'lucide-react';
 import { money } from '../data/catalog';
+import { resolveMediaUrl } from '../lib/storagePaths';
 
 export function Logo() {
   return (
@@ -93,11 +94,12 @@ export function PageIntro({ title, desc, action }) {
 }
 
 export function ProductArt({ product }) {
-  if (product?.image) {
+  const imageSrc = resolveMediaUrl(product?.image || product?.primary_image_url);
+  if (imageSrc) {
     return (
       <img
         className="product-art-image"
-        src={product.image}
+        src={imageSrc}
         alt={product.name}
         loading="lazy"
       />

@@ -217,7 +217,7 @@ export function AdminCreatorHub({ setToast }) {
   const replaceReviewImage = async (file) => {
     if (!file || !reviewItem) return;
     try {
-      const res = await uploadAdminFile(file);
+      const res = await uploadAdminFile(file, { bucket: 'product-images', folder: 'creators' });
       setReviewItem((r) => ({ ...r, editImages: [res.url, ...(r.editImages || []).slice(1)] }));
       setToast?.('Approved product image uploaded.');
     } catch (e) {
@@ -716,11 +716,6 @@ export function AdminCreatorHub({ setToast }) {
                         <button type="button" className="admin-btn sm" onClick={() => setSelectedCreator(c)}>
                           <Eye size={13} /> Profile
                         </button>
-                        {c.email && (
-                          <button type="button" className="admin-btn sm" title="Send Creator Invitation" onClick={() => sendCreatorInvite(c)}>
-                            <Mail size={13} /> Invite
-                          </button>
-                        )}
                         {c.accountStatus === 'active' ? (
                           <button
                             type="button"

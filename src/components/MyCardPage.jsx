@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Check, CreditCard, Plus, ShieldCheck, Trash2 } from 'lucide-react';
 import { Empty, Field, PageIntro } from './SharedUI';
 
-export function MyCardPage({ methods, setMethods, setToast }) {
+export function MyCardPage({ methods, setMethods, setToast, user }) {
   const [adding, setAdding] = useState(false);
   const [type, setType] = useState('Card');
   const [label, setLabel] = useState('');
@@ -11,12 +11,20 @@ export function MyCardPage({ methods, setMethods, setToast }) {
   const [upiId, setUpiId] = useState('');
   const [error, setError] = useState('');
 
+  const persistMethods = (next) => {
+    setMethods(next);
+    localStorage.setItem('blendsy-payment-methods', JSON.stringify(next));
+    if (user?.id) {
+      localStorage.setItem(`blendsy-payment-methods-${user.id}`, JSON.stringify(next));
+    }
+  };
+
   const saveMethod = (e) => {
     e.preventDefault();
     setError('');
     if (type === 'Card') {
-      if (!label.trim() || !/^\d{4}$/.test(last4.trim()) || !/^\d{2}\/\d{2}$/.test(expiry.trim())) {
-        setError('Enter cardholder label, last 4 digits only, and MM/YY expiry.');
+      if (!label.trim() || !/^\d{4}$/.test(last4.trim()) || !/^(0[1-9]|1[0-2])\/\d{2}$/.test(expiry.trim())) {
+        setError('Enter cardholder label, last 4 digits only, and valid MM/YY expiry.');
         return;
       }
       const next = [
@@ -31,11 +39,10 @@ export function MyCardPage({ methods, setMethods, setToast }) {
           isDefault: methods.length === 0,
         },
       ];
-      setMethods(next);
-      localStorage.setItem('blendsy-payment-methods', JSON.stringify(next));
+      persistMethods(next);
       setToast('Masked card reference saved (no raw card number or CVV stored).');
     } else {
-      if (!upiId.includes('@')) {
+      if (!/^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+$/.test(upiId.trim())) {
         setError('Enter a valid UPI ID (e.g. name@upi).');
         return;
       }
@@ -50,8 +57,7 @@ export function MyCardPage({ methods, setMethods, setToast }) {
           isDefault: methods.length === 0,
         },
       ];
-      setMethods(next);
-      localStorage.setItem('blendsy-payment-methods', JSON.stringify(next));
+      persistMethods(next);
       setToast('UPI payment method saved.');
     }
     setAdding(false);
@@ -63,18 +69,16 @@ export function MyCardPage({ methods, setMethods, setToast }) {
 
   const setDefault = (id) => {
     const next = methods.map((m) => ({ ...m, isDefault: m.id === id }));
-    setMethods(next);
-    localStorage.setItem('blendsy-payment-methods', JSON.stringify(next));
+    persistMethods(next);
     setToast('Default payment method updated.');
   };
 
   const removeMethod = (id) => {
-    const filtered = methods.filter((m) => m.id !== id);
+    let filtered = methods.filter((m) => m.id !== id);
     if (filtered.length > 0 && !filtered.some((m) => m.isDefault)) {
-      filtered[0].isDefault = true;
+      filtered = filtered.map((m, idx) => (idx === 0 ? { ...m, isDefault: true } : m));
     }
-    setMethods(filtered);
-    localStorage.setItem('blendsy-payment-methods', JSON.stringify(filtered));
+    persistMethods(filtered);
     setToast('Payment method removed.');
   };
 

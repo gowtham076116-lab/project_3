@@ -32,6 +32,9 @@ import {
 } from '../data/catalog';
 import { Empty, Field, MobileBottomSheet, PageIntro, ProductArt, ProductGrid } from './SharedUI';
 import { EditorialLookbookSection } from './EditorialLookbookSection';
+import { resolveMediaUrl } from '../lib/storagePaths';
+import { invokeEdgeFunction, isSupabaseConfigured } from '../services/supabaseClient';
+import { triggerSheetsSync } from '../services/sheetsSyncService';
 
 export function ExplorePage({
   query,
@@ -46,6 +49,7 @@ export function ExplorePage({
   creatorBlends = [],
   creators = [],
   go,
+  setToast,
 }) {
   const [heatFilter, setHeatFilter] = useState('All');
   const [sortBy, setSortBy] = useState('featured');
@@ -140,7 +144,7 @@ export function ExplorePage({
   }, [catalogSource, creatorBlendItems, category, heatFilter, query, sortBy]);
 
   const renderShelfCard = (p, extraSubtitle, isCreatorCard = false) => {
-    const isSaved = saved.some((s) => s === p.id || (typeof s === 'object' && s.id === p.id));
+    const isSaved = saved.some((s) => String(s) === String(p.id) || (typeof s === 'object' && String(s.id) === String(p.id)));
     return (
       <article className={`product-card explore-shelf-card ${isCreatorCard ? 'is-creator-product' : ''} palette-${p.palette || 'cacao'}`} key={p.id}>
         <div
@@ -376,7 +380,12 @@ export function ExplorePage({
         </>
       )}
 
-      <EditorialLookbookSection onOpenProduct={onOpenProduct} add={add} />
+      <EditorialLookbookSection
+        onOpenProduct={onOpenProduct}
+        add={add}
+        setToast={setToast}
+        liveProducts={catalogSource}
+      />
 
       <MobileBottomSheet
         open={filterSheetOpen}
@@ -455,7 +464,27 @@ export function ProductDetailsPage({
 }) {
   const [pack, setPack] = useState(product.packSizes?.[0] || product.unit);
   const [qty, setQty] = useState(1);
-  const isSaved = saved.some((s) => s === product.id);
+
+  useEffect(() => {
+    setPack(product.packSizes?.[0] || product.unit || '100 g');
+    setQty(1);
+  }, [product?.id]);
+
+  const activePrice = useMemo(() => {
+    const matchedVariant = Array.isArray(product.variants)
+      ? product.variants.find((v) => String(v.pack_size || v.unit || '').toLowerCase() === String(pack || '').toLowerCase())
+      : null;
+    if (matchedVariant && Number(matchedVariant.price) > 0) return Number(matchedVariant.price);
+    const base = Number(product.price || 0);
+    if (!base) return 0;
+    const packStr = String(pack || '').toLowerCase();
+    if (packStr.includes('500')) return Math.round(base * 4.3);
+    if (packStr.includes('250')) return Math.round(base * 2.3);
+    if (packStr.includes('1 kg') || packStr.includes('1000')) return Number(product.wholesalePrice) || Math.round(base * 8);
+    return base;
+  }, [product, pack]);
+
+  const isSaved = saved.some((s) => String(s) === String(product.id));
   const isPurchasable = product.purchasable !== false;
 
   return (
@@ -475,7 +504,7 @@ export function ProductDetailsPage({
 
           <div className="detail-price-row">
             <strong className="detail-price-hero num-tabular">
-              {product.price ? money(product.price) : 'Price on request'}
+              {activePrice > 0 ? money(activePrice) : 'Price on request'}
             </strong>
             <span className="detail-stock-pill">
               {isPurchasable ? 'In stock · Fresh-milled weekly' : 'Editorial story'}
@@ -520,7 +549,7 @@ export function ProductDetailsPage({
               <button
                 type="button"
                 className="btn primary detail-desktop-add"
-                onClick={() => add({ ...product, unit: pack }, qty)}
+                onClick={() => add({ ...product, unit: pack, price: activePrice || product.price }, qty)}
               >
                 <Plus size={16} /> Add {pack} to cart
               </button>
@@ -563,9 +592,9 @@ export function ProductDetailsPage({
             type="button"
             className="btn primary"
             style={{ flex: 1 }}
-            onClick={() => add({ ...product, unit: pack }, qty)}
+            onClick={() => add({ ...product, unit: pack, price: activePrice || product.price }, qty)}
           >
-            <Plus size={16} /> Add {pack} {product.price ? `· ${money(product.price * qty)}` : ''}
+            <Plus size={16} /> Add {pack} {activePrice > 0 ? `· ${money(activePrice * qty)}` : ''}
           </button>
         </div>
       )}
@@ -575,21 +604,21 @@ export function ProductDetailsPage({
 
 export const BLENDIO_AUTO_ADVANCE_MS = 2000;
 
-export function ReelsPage({ onOpenProduct, onOpenRecipe, onOpenCreator, add }) {
-  const [likes, setLikes] = useState(() =>
-    JSON.parse(localStorage.getItem('blendsy-reel-likes') || '[]')
-  );
-  const [saves, setSaves] = useState(() =>
-    JSON.parse(localStorage.getItem('blendsy-reel-saves') || '[]')
-  );
-  const [follows, setFollows] = useState(() =>
-    JSON.parse(localStorage.getItem('blendsy-reel-follows') || '[]')
-  );
+export function ReelsPage({ onOpenProduct, onOpenRecipe, onOpenCreator, add, liveProducts = [] }) {
+  const safeJson = (k, fb) => {
+    try {
+      const raw = localStorage.getItem(k);
+      return raw ? JSON.parse(raw) : fb;
+    } catch {
+      return fb;
+    }
+  };
+  const [likes, setLikes] = useState(() => safeJson('blendsy-reel-likes', []));
+  const [saves, setSaves] = useState(() => safeJson('blendsy-reel-saves', []));
+  const [follows, setFollows] = useState(() => safeJson('blendsy-reel-follows', []));
   const [commentFor, setCommentFor] = useState(null);
   const [commentText, setCommentText] = useState('');
-  const [comments, setComments] = useState(() =>
-    JSON.parse(localStorage.getItem('blendsy-reel-comments') || '{}')
-  );
+  const [comments, setComments] = useState(() => safeJson('blendsy-reel-comments', {}));
   const [activeIdx, setActiveIdx] = useState(0);
   const [userScrolling, setUserScrolling] = useState(false);
   const feedRef = useRef(null);
@@ -683,7 +712,13 @@ export function ReelsPage({ onOpenProduct, onOpenRecipe, onOpenCreator, add }) {
         onTouchMove={handleManualScroll}
       >
         {reelsData.map((r, idx) => {
-          const linkedProduct = products.find((p) => p.id === r.productId);
+          const staticProd = products.find((p) => String(p.id) === String(r.productId));
+          const linkedProduct =
+            liveProducts.find(
+              (p) =>
+                String(p.id) === String(r.productId) ||
+                (staticProd && p.name.toLowerCase() === staticProd.name.toLowerCase())
+            ) || staticProd;
           const linkedRecipe = recipes.find((rec) => rec.id === r.recipeId);
           return (
             <article
@@ -741,7 +776,7 @@ export function ReelsPage({ onOpenProduct, onOpenRecipe, onOpenCreator, add }) {
               <div className="reel-copy">
                 <div className="reel-creator">
                   <img
-                    src={r.creatorAvatar || '/products/image-10.jpg'}
+                    src={resolveMediaUrl(r.creatorAvatar || '/products/image-10.jpg')}
                     alt={r.creator}
                     className="creator-avatar-img"
                   />
@@ -873,8 +908,19 @@ export function RecipesPage({ onOpenRecipe }) {
   );
 }
 
-export function RecipeDetailPage({ recipe, add, onBack, onOpenProduct }) {
-  const relatedProducts = products.filter((p) => recipe.productIds?.includes(p.id));
+export function RecipeDetailPage({ recipe, add, onBack, onOpenProduct, liveProducts = [] }) {
+  const relatedProducts = (recipe.productIds || [])
+    .map((pid) => {
+      const staticProd = products.find((p) => String(p.id) === String(pid));
+      return (
+        liveProducts.find(
+          (p) =>
+            String(p.id) === String(pid) ||
+            (staticProd && p.name.toLowerCase() === staticProd.name.toLowerCase())
+        ) || staticProd
+      );
+    })
+    .filter(Boolean);
   return (
     <>
       <button type="button" className="back-link" onClick={onBack}>
@@ -1418,8 +1464,29 @@ export function OrdersPage({ orders, mode, go, onReorder, setToast }) {
 }
 
 export function ProfilePage({ profile, setProfile, savedCount, blendsCount, go, setToast, onLogout, user }) {
-  const saveProfile = () => {
+  const saveProfile = async () => {
     localStorage.setItem('blendsy-profile', JSON.stringify(profile));
+    if (isSupabaseConfigured()) {
+      try {
+        await invokeEdgeFunction('auth-hooks/profile', {
+          method: 'PATCH',
+          body: {
+            name: profile.name || '',
+            phone: profile.phone || '',
+            address: profile.address || '',
+            city: profile.city || '',
+            pin: profile.pin || '',
+            heatPreference: profile.heat || 'Medium',
+          },
+        });
+        triggerSheetsSync('profile_updated');
+        setToast('Profile & preferences saved.');
+        return;
+      } catch (err) {
+        setToast(err.message || 'Could not save profile to server.');
+        return;
+      }
+    }
     setToast('Profile & preferences saved locally.');
   };
   return (

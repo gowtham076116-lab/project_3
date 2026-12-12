@@ -1,337 +1,266 @@
-import { products as catalogProducts } from '../data/catalog';
+import {
+  STORAGE_BUCKETS,
+  buildBatchCoaPath,
+  buildOrderInvoicePath,
+  buildProductGalleryPath,
+  buildProductPrimaryPath,
+  buildUserAvatarPath,
+  buildUserDocumentPath,
+  extractFileExtension,
+  getInvoiceSignedUrl,
+  resolveMediaUrl,
+  uploadCoaDocument,
+  uploadInvoicePdf,
+  uploadProductGalleryImage,
+  uploadProductImage,
+  uploadStorageAsset,
+  uploadUserAvatar,
+  uploadUserDocument,
+} from '../services/storageService';
+import { triggerSheetsSync } from '../services/sheetsSyncService';
+import {
+  getSupabaseAccessToken,
+  invokeEdgeFunction,
+  isSupabaseConfigured,
+  supabase,
+} from '../services/supabaseClient';
 
-function buildStaticFallback(path) {
-  const clean = String(path || '').split('?')[0];
-  const today = new Date();
-  const ymd = (offsetDays) => new Date(today.getTime() - offsetDays * 86400000).toISOString().slice(0, 10);
-  const shortLabel = (offsetDays) =>
-    new Date(today.getTime() - offsetDays * 86400000).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' });
+const SHEETS_SYNC_PATH_RE = /^\/api\/admin\/(products|orders|inventory|customers|auth\/)/i;
+const ADMIN_BI_PATH_RE = /^\/(dashboard|bi|analytics\/full|reports\/|search)/i;
 
-  const dailySeries = Array.from({ length: 14 }, (_, idx) => {
-    const off = 13 - idx;
-    const rev = 8400 + ((idx * 2350) % 11200);
-    const prevRev = Math.round(rev * 0.86);
-    const orders = 9 + ((idx * 3) % 11);
-    const completed = Math.max(1, orders - 2);
-    const pending = 1;
-    const cancelled = orders - completed - pending;
-    return {
-      date: ymd(off),
-      label: shortLabel(off),
-      revenue: rev,
-      prevRevenue: prevRev,
-      orders,
-      completed,
-      pending,
-      cancelled,
-      customers: Math.max(4, orders - 2),
-      aov: Math.round(rev / orders),
-    };
-  });
-
-  const hourlyActivity = Array.from({ length: 24 }, (_, h) => ({
-    hour: `${String(h).padStart(2, '0')}:00`,
-    orders: h >= 9 && h <= 22 ? 2 + ((h * 5) % 9) : (h % 2),
-    revenue: (h >= 9 && h <= 22 ? 2 + ((h * 5) % 9) : (h % 2)) * 890,
-  }));
-
-  const bestSellers = (catalogProducts || []).slice(0, 8).map((p, i) => ({
-    id: p.id,
-    name: p.name,
-    category: p.cat || p.kind || 'Spice Blends',
-    image: p.image || '/products/garam masala.png',
-    price: p.price || 299,
-    units: 42 - i * 4,
-    revenue: (42 - i * 4) * (p.price || 299),
-    stockQty: 64 - i * 5,
-    status: 'active',
-  }));
-
-  const recentOrders = [
-    { id: 'BLD-2026-1042', customer: 'Ananya Nair', customer_name: 'Ananya Nair', channel: 'D2C', total: 1245, status: 'Delivered', fulfilment_status: 'Delivered', paymentStatus: 'Successful', payment_status: 'Successful', createdAt: new Date(today.getTime() - 2 * 3600000).toISOString(), created_at: new Date(today.getTime() - 2 * 3600000).toISOString(), items: 3 },
-    { id: 'BLD-2026-1041', customer: 'Malabar Spice Kitchen', customer_name: 'Malabar Spice Kitchen', channel: 'B2B', total: 14800, status: 'Processing', fulfilment_status: 'Processing', paymentStatus: 'Successful', payment_status: 'Successful', createdAt: new Date(today.getTime() - 5 * 3600000).toISOString(), created_at: new Date(today.getTime() - 5 * 3600000).toISOString(), items: 12 },
-    { id: 'BLD-2026-1040', customer: 'Rohan Deshmukh', customer_name: 'Rohan Deshmukh', channel: 'D2C', total: 840, status: 'Shipped', fulfilment_status: 'Shipped', paymentStatus: 'Successful', payment_status: 'Successful', createdAt: new Date(today.getTime() - 9 * 3600000).toISOString(), created_at: new Date(today.getTime() - 9 * 3600000).toISOString(), items: 2 },
-    { id: 'BLD-2026-1039', customer: 'Meera Krishnan', customer_name: 'Meera Krishnan', channel: 'D2C', total: 1590, status: 'Pending', fulfilment_status: 'Pending', paymentStatus: 'Successful', payment_status: 'Successful', createdAt: new Date(today.getTime() - 18 * 3600000).toISOString(), created_at: new Date(today.getTime() - 18 * 3600000).toISOString(), items: 4 },
-  ];
-
-  if (clean === '/api/admin/auth/me') {
-    return {
-      admin: {
-        id: 'adm-demo',
-        name: 'Blendsy Demo Admin',
-        email: 'demo.admin@blendsy.in',
-        role: 'super_admin',
-        isSuperAdmin: true,
-        isStaff: false,
-        staticPreview: true,
-      },
-    };
+export async function fetchSupabaseCustomers() {
+  if (!isSupabaseConfigured() || !supabase) {
+    return adminFetch('/api/admin/customers');
   }
-
-  if (clean === '/api/admin/auth/login' || clean === '/api/admin/auth/staff-login') {
-    return {
-      admin: {
-        id: 'adm-demo',
-        name: 'Blendsy Demo Admin',
-        email: 'admin@blendsy.in',
-        role: 'super_admin',
-        isSuperAdmin: true,
-        isStaff: false,
-        staticPreview: true,
-      },
-    };
+  const token = await getSupabaseAccessToken();
+  if (token) {
+    try {
+      const data = await invokeEdgeFunction('admin-ops/customers', { method: 'GET', token });
+      if (Array.isArray(data?.customers)) {
+        return { customers: data.customers };
+      }
+    } catch {
+      // Fall through to direct RLS query
+    }
   }
-
-  const totalRevenue = dailySeries.reduce((s, d) => s + d.revenue, 0);
-  const totalOrders = dailySeries.reduce((s, d) => s + d.orders, 0);
-  const monthlySeries = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'].map((m, idx) => ({
-    month: m,
-    revenue: 115000 + ((idx * 19500) % 95000),
-    orders: 120 + ((idx * 17) % 85),
-  }));
-  const categoryRevenue = [
-    { category: 'Spice Blends', name: 'Spice Blends', revenue: Math.round(totalRevenue * 0.44), value: Math.round(totalRevenue * 0.44), orders: Math.round(totalOrders * 0.45) },
-    { category: 'Whole Spices', name: 'Whole Spices', revenue: Math.round(totalRevenue * 0.28), value: Math.round(totalRevenue * 0.28), orders: Math.round(totalOrders * 0.27) },
-    { category: 'Custom Blends', name: 'Custom Blends', revenue: Math.round(totalRevenue * 0.18), value: Math.round(totalRevenue * 0.18), orders: Math.round(totalOrders * 0.18) },
-    { category: 'Gift Boxes', name: 'Gift Boxes', revenue: Math.round(totalRevenue * 0.10), value: Math.round(totalRevenue * 0.10), orders: Math.round(totalOrders * 0.10) },
-  ];
-  const paymentMethodDist = [
-    { name: 'UPI', value: Math.round(totalRevenue * 0.58) },
-    { name: 'Card', value: Math.round(totalRevenue * 0.28) },
-    { name: 'NetBanking', value: Math.round(totalRevenue * 0.09) },
-    { name: 'COD', value: Math.round(totalRevenue * 0.05) },
-  ];
-  const geoSales = [
-    { city: 'Bengaluru', orders: 58, revenue: Math.round(totalRevenue * 0.31) },
-    { city: 'Mumbai', orders: 44, revenue: Math.round(totalRevenue * 0.24) },
-    { city: 'Kochi', orders: 36, revenue: Math.round(totalRevenue * 0.19) },
-    { city: 'Chennai', orders: 29, revenue: Math.round(totalRevenue * 0.15) },
-    { city: 'Hyderabad', orders: 23, revenue: Math.round(totalRevenue * 0.11) },
-  ];
-  const customerTable = recentOrders.map((o, i) => ({
-    id: `cust-${i + 1}`,
-    name: o.customer_name,
-    email: `${o.customer_name.toLowerCase().replace(/[^a-z]+/g, '.')}@blendsy.in`,
-    segment: i === 1 ? 'High-Value Customers' : i % 2 === 0 ? 'Repeat Buyers' : 'First-Time Buyers',
-    totalOrders: 2 + i * 2,
-    totalSpending: o.total * (2 + i),
-    lastPurchase: o.created_at.slice(0, 10),
-    status: 'Active',
-  }));
-
-  if (clean === '/api/admin/bi') {
-    const grossSales = Math.round(totalRevenue * 1.07);
-    const discounts = Math.round(totalRevenue * 0.05);
-    const refunds = 1420;
-    const taxCollected = Math.round(totalRevenue * 0.05);
-    const shippingCharges = 3240;
-    return {
-      window: { startYmd: ymd(13), endYmd: ymd(0), days: 14 },
-      overview: {
-        totalRevenue,
-        todayRevenue: dailySeries[dailySeries.length - 1].revenue,
-        revenueChangePct: 14.2,
-        totalOrders,
-        todayOrders: dailySeries[dailySeries.length - 1].orders,
-        ordersChangePct: 11.4,
-        aov: Math.round(totalRevenue / Math.max(1, totalOrders)),
-        aovChangePct: 4.8,
-        conversionRate: 3.8,
-        totalCustomers: 318,
-        newCustomers: 46,
-        returningCustomers: 272,
-        newCustomersChangePct: 9.5,
-        completedOrders: Math.round(totalOrders * 0.78),
-        pendingOrders: Math.round(totalOrders * 0.16),
-        cancelledOrders: Math.max(1, Math.round(totalOrders * 0.06)),
-        returnedOrders: 2,
-        refundAmount: refunds,
-        refundCount: 2,
-      },
-      financials: {
-        grossSales,
-        netSales: grossSales - discounts - refunds,
-        discounts,
-        refunds,
-        taxCollected,
-        shippingCharges,
-        cogsNote: 'Demo preview figures shown — live COGS and GST ledgers sync automatically when connected to the Blendsy API server.',
-      },
-      dailySales: {
-        dailySeries,
-        highestDay: dailySeries.reduce((a, b) => (b.revenue > a.revenue ? b : a), dailySeries[0]),
-        lowestDay: dailySeries.reduce((a, b) => (b.revenue < a.revenue ? b : a), dailySeries[0]),
-        hourlyActivity,
-        peakHour: hourlyActivity[19],
-        performance: {
-          today: dailySeries[dailySeries.length - 1].revenue,
-          yesterday: dailySeries[dailySeries.length - 2].revenue,
-          thisWeek: dailySeries.slice(-7).reduce((s, d) => s + d.revenue, 0),
-          avgDailyRevenue: Math.round(totalRevenue / dailySeries.length),
-        },
-        comparisons: { todayVsYesterdayPct: 8.4, thisWeekVsLastPct: 12.1 },
-      },
-      charts: {
-        orderStatusDist: [
-          { name: 'Delivered', value: 114 },
-          { name: 'Processing', value: 18 },
-          { name: 'Shipped', value: 14 },
-          { name: 'Pending', value: 7 },
-        ],
-        channelSplit: [
-          { name: 'D2C Storefront', value: Math.round(totalRevenue * 0.68) },
-          { name: 'B2B Wholesale', value: Math.round(totalRevenue * 0.32) },
-        ],
-        monthlySeries,
-        categoryRevenue,
-        paymentMethodDist,
-        geoSales,
-        customerAcquisitionSeries: dailySeries.map((d) => ({
-          label: d.label,
-          newCustomers: Math.max(1, Math.round(d.customers * 0.45)),
-          returningOrders: Math.max(2, Math.round(d.orders * 0.62)),
-        })),
-      },
-      products: { bestSellers, lowStock: bestSellers.slice(-2), totalActive: catalogProducts.length },
-      customers: {
-        total: 318,
-        newCount: 46,
-        returningCount: 272,
-        segments: { firstTime: 112, repeat: 138, highValue: 44, inactive: 24 },
-        table: customerTable,
-        topCustomers: customerTable,
-      },
-      recentOrders,
-    };
+  const [{ data: profiles, error: profErr }, { data: orders }] = await Promise.all([
+    supabase.from('profiles').select('*').eq('is_staff', false).order('created_at', { ascending: false }),
+    supabase.from('orders').select('user_id, total, payment_status'),
+  ]);
+  if (profErr) throw new Error(profErr.message || 'Unable to load customers from Supabase.');
+  const stats = new Map();
+  for (const o of orders || []) {
+    const cur = stats.get(o.user_id) || { count: 0, spent: 0 };
+    cur.count += 1;
+    if (o.payment_status === 'Paid' || o.payment_status === 'COD_Pending') {
+      cur.spent += Number(o.total || 0);
+    }
+    stats.set(o.user_id, cur);
   }
-
-  if (clean === '/api/admin/analytics/full') {
-    const d2cRevenue = Math.round(totalRevenue * 0.68);
-    const b2bRevenue = totalRevenue - d2cRevenue;
-    return {
-      executive: {
-        totalRevenue,
-        prevRevenue: Math.round(totalRevenue * 0.87),
-        revenueChangePct: 14.2,
-        totalOrders,
-        aov: Math.round(totalRevenue / Math.max(1, totalOrders)),
-        d2cRevenue,
-        d2cOrders: Math.round(totalOrders * 0.82),
-        b2bRevenue,
-        b2bOrders: Math.max(1, totalOrders - Math.round(totalOrders * 0.82)),
-        repeatRate: 64.5,
-        newCustomers: 46,
-        ltv: 3420,
-      },
-      series: dailySeries,
-      revenueByCategory: categoryRevenue,
-      products: { bestSellers, lowStock: bestSellers.slice(-2), slowMovers: bestSellers.slice(-2), totalActive: catalogProducts.length },
-      b2b: {
-        totalBuyers: 18,
-        pendingKyc: 2,
-        activeRfqs: 4,
-        conversionRate: 34.5,
-        totalWholesaleRevenue: b2bRevenue,
-        topBuyers: [
-          { company: 'Malabar Spice Kitchen', orders: 12, revenue: 48200, status: 'Approved' },
-          { company: 'Deccan Fine Foods', orders: 8, revenue: 31400, status: 'Approved' },
-        ],
-      },
-      inventory: {
-        totalSkus: catalogProducts.length,
-        lowStockCount: 3,
-        outOfStockCount: 0,
-        turnoverRate: 4.2,
-        lowStockItems: bestSellers.slice(-2),
-      },
-      campaigns: {
-        totalActive: 3,
-        couponRedemptions: 48,
-        discountSpend: Math.round(totalRevenue * 0.05),
-        attributedRevenue: Math.round(totalRevenue * 0.34),
-        list: [
-          { code: 'BLENDSY10', redemptions: 32, revenue: 42800, status: 'Active' },
-          { code: 'SPICE20', redemptions: 16, revenue: 21400, status: 'Active' },
-        ],
-      },
-      payments: {
-        successRate: 98.4,
-        totalCollected: totalRevenue,
-        pendingAmount: 4200,
-        refundAmount: 1420,
-        methods: paymentMethodDist.map((m) => ({ method: m.name, count: Math.max(4, Math.round(m.value / 950)), amount: m.value })),
-      },
-      fulfilment: {
-        onTimeRate: 96.2,
-        avgDispatchHours: 6.4,
-        delivered: 114,
-        inTransit: 14,
-        pending: 7,
-        cancelled: 3,
-      },
-    };
-  }
-
-  if (clean === '/api/admin/dashboard') {
-    return {
-      alerts: {
-        pendingB2bKyc: 2,
-        lowStockIngredients: 3,
-        lowStockProducts: 2,
-        pendingCreators: 1,
-        openTickets: 2,
-        pendingRefunds: 1,
-        batchesMissingCoa: 1,
-        pendingBlends: 3,
-        pendingRfqs: 2,
-      },
-      inventoryHealth: {
-        lowStockList: [{ name: 'Byadgi Whole Chillies', available_qty: 14, unit: 'kg' }],
-      },
-      activeBanners: [],
-      activeCollections: [],
-      recentActivity: [],
-    };
-  }
-
-  if (clean.startsWith('/api/admin/products')) {
-    return { products: bestSellers, total: bestSellers.length };
-  }
-  if (clean.startsWith('/api/admin/orders')) {
-    return { orders: recentOrders, total: recentOrders.length };
-  }
-  if (clean.startsWith('/api/admin/customers')) {
-    return { customers: recentOrders.map((o, i) => ({ id: `cust-${i + 1}`, name: o.customer, email: `customer${i + 1}@blendsy.in`, ordersCount: 3 + i, totalSpent: o.total * 2, channel: o.channel })), total: recentOrders.length };
-  }
-  if (clean.startsWith('/api/admin/search')) {
-    return { orders: [], products: bestSellers.slice(0, 3), customers: [] };
-  }
-
   return {
-    ok: true,
-    items: [],
-    data: [],
-    rows: [],
-    list: [],
-    records: [],
-    products: bestSellers,
-    orders: recentOrders,
-    customers: [],
-    staff: [],
-    logs: [],
-    offers: [],
-    blends: [],
-    creators: [],
-    tickets: [],
-    subscriptions: [],
-    banners: [],
-    collections: [],
-    settings: {},
-    staticPreview: true,
+    customers: (profiles || []).map((p) => {
+      const s = stats.get(p.id) || { count: 0, spent: 0 };
+      return { ...p, total_orders: s.count, total_spending: Number(s.spent.toFixed(2)) };
+    }),
   };
 }
 
+export async function updateSupabaseCustomerStatus(customerId, status) {
+  if (!isSupabaseConfigured() || !supabase) {
+    return adminFetch(`/api/admin/customers/${encodeURIComponent(customerId)}`, {
+      method: 'PATCH',
+      body: { status },
+    });
+  }
+  const token = await getSupabaseAccessToken();
+  const data = await invokeEdgeFunction(`admin-ops/customers/${encodeURIComponent(customerId)}`, {
+    method: 'PATCH',
+    token,
+    body: { status },
+  });
+  triggerSheetsSync('customer_status_updated');
+  return data;
+}
+
 export async function adminFetch(path, options = {}) {
+  const method = String(options.method || 'GET').toUpperCase();
+  const cleanPath = String(path || '');
+
+  if (isSupabaseConfigured() && supabase && cleanPath.startsWith('/api/admin')) {
+    const token = await getSupabaseAccessToken();
+
+    if (cleanPath === '/api/admin/auth/me' && method === 'GET') {
+      if (!token) throw new Error('Admin sign-in required.');
+      const { data: { user } } = await supabase.auth.getUser(token);
+      if (!user) throw new Error('Invalid or expired session.');
+      const { data: profile } = await supabase.from('profiles').select('*').eq('id', user.id).maybeSingle();
+      const { data: roles } = await supabase.from('user_roles').select('role').eq('user_id', user.id);
+      return {
+        user: {
+          id: user.id,
+          email: user.email,
+          name: profile?.name || user.user_metadata?.name || 'Admin',
+          role: roles?.[0]?.role || (profile?.is_staff ? 'admin' : 'customer'),
+          is_staff: Boolean(profile?.is_staff || roles?.length),
+        },
+      };
+    }
+
+    if (cleanPath === '/api/admin/auth/logout' && method === 'POST') {
+      await supabase.auth.signOut();
+      return { ok: true };
+    }
+
+    if (cleanPath === '/api/admin/auth/change-password' && method === 'POST') {
+      const bodyObj = typeof options.body === 'string' ? JSON.parse(options.body) : options.body || {};
+      const newPassword = bodyObj.newPassword || bodyObj.password;
+      if (!newPassword) throw new Error('New password is required.');
+      const { error } = await supabase.auth.updateUser({ password: newPassword });
+      if (error) throw new Error(error.message);
+      return { ok: true };
+    }
+
+    if (cleanPath === '/api/admin/customers' && method === 'GET') {
+      return fetchSupabaseCustomers();
+    }
+
+    const subRoute = cleanPath.slice('/api/admin'.length) || '/';
+
+    if ((subRoute === '/content/calendar' || subRoute === '/content/media') && method === 'GET') {
+      return { items: [], media: [], calendar: [] };
+    }
+
+    const targetFn = ADMIN_BI_PATH_RE.test(subRoute) ? 'admin-bi' : 'admin-ops';
+    let bodyObj = options.body
+      ? typeof options.body === 'string'
+        ? JSON.parse(options.body)
+        : options.body
+      : undefined;
+
+    if (bodyObj && method !== 'GET' && method !== 'HEAD') {
+      if (/^\/orders\/[^/]+$/.test(subRoute)) {
+        const rawPay = bodyObj.payment_status ?? bodyObj.paymentStatus;
+        const payMap = {
+          Successful: 'Paid',
+          'Sandbox Verified': 'Paid',
+          COD: 'COD_Pending',
+          'Pending Verification': 'Pending',
+        };
+        const normalizedPay = rawPay !== undefined ? (payMap[rawPay] || rawPay) : undefined;
+        bodyObj = {
+          ...bodyObj,
+          fulfilment_status: bodyObj.fulfilment_status ?? bodyObj.fulfilmentStatus,
+          ...(normalizedPay ? { payment_status: normalizedPay } : {}),
+          awb_number: bodyObj.awb_number ?? bodyObj.awbNumber,
+          estimated_delivery: bodyObj.estimated_delivery ?? bodyObj.estimatedDelivery,
+          internal_notes: bodyObj.internal_notes ?? bodyObj.internalNotes,
+        };
+      } else if (/^\/products(\/\d+)?$/.test(subRoute)) {
+        bodyObj = {
+          ...bodyObj,
+          wholesale_price: bodyObj.wholesale_price ?? bodyObj.wholesalePrice,
+          moq_kg: bodyObj.moq_kg ?? bodyObj.moqKg,
+          stock_qty: bodyObj.stock_qty ?? bodyObj.stockQty,
+          min_stock_level: bodyObj.min_stock_level ?? bodyObj.minStockLevel,
+          source_type: bodyObj.source_type ?? bodyObj.sourceType,
+          creator_name: bodyObj.creator_name ?? bodyObj.creatorName,
+          seo_title: bodyObj.seo_title ?? bodyObj.seoTitle,
+          seo_description: bodyObj.seo_description ?? bodyObj.seoDescription,
+        };
+      } else if (/^\/b2b\/businesses\/[^/]+$/.test(subRoute)) {
+        bodyObj = {
+          ...bodyObj,
+          kyc_status: bodyObj.kyc_status ?? bodyObj.kycStatus,
+        };
+      } else if (/^\/b2b\/requests\/[^/]+$/.test(subRoute)) {
+        bodyObj = {
+          ...bodyObj,
+          quoted_rate: bodyObj.quoted_rate ?? bodyObj.quotedRate,
+          quoted_amount: bodyObj.quoted_amount ?? bodyObj.quotedAmount,
+        };
+      } else if (/^\/creators\/[^/]+$/.test(subRoute) && !subRoute.includes('/submissions/')) {
+        bodyObj = {
+          ...bodyObj,
+          approval_status: bodyObj.approval_status ?? bodyObj.approvalStatus,
+          account_status: bodyObj.account_status ?? bodyObj.accountStatus,
+        };
+      }
+    }
+
+    const data = await invokeEdgeFunction(`${targetFn}${subRoute}`, {
+      method,
+      token: token || undefined,
+      body: method === 'GET' || method === 'HEAD' ? undefined : bodyObj,
+    });
+
+    if (method === 'GET' && subRoute.startsWith('/orders') && Array.isArray(data?.orders)) {
+      data.orders = data.orders.map((o) => ({
+        ...o,
+        items: Array.isArray(o.items) ? o.items : Array.isArray(o.order_items) ? o.order_items : [],
+        delivery: o.delivery || o.delivery_address || {},
+      }));
+    }
+
+    if (method === 'GET' && subRoute.startsWith('/products') && Array.isArray(data?.products)) {
+      data.products = data.products.map((p) => ({
+        ...p,
+        price: Number(p.price ?? p.base_price ?? 0),
+        image: p.image || p.primary_image_url || '/products/garam masala.png',
+        wholesalePrice: Number(p.wholesalePrice ?? p.wholesale_price ?? 480),
+        moqKg: Number(p.moqKg ?? p.moq_kg ?? 5),
+        stockQty: Number(p.stockQty ?? p.stock_qty ?? 0),
+        minStockLevel: Number(p.minStockLevel ?? p.min_stock_level ?? 10),
+        packSizes: Array.isArray(p.packSizes) ? p.packSizes : Array.isArray(p.pack_sizes) ? p.pack_sizes : ['100 g', '250 g'],
+        sourceType: p.sourceType || p.source_type || 'admin',
+        creatorName: p.creatorName || p.creator_name || '',
+        seoTitle: p.seoTitle || p.seo_title || '',
+        seoDescription: p.seoDescription || p.seo_description || '',
+      }));
+    }
+
+    if (method === 'GET' && subRoute.startsWith('/creators/overview') && Array.isArray(data?.creators)) {
+      const subs = data.submissions || [];
+      const comms = data.commissions || [];
+      const evts = data.events || [];
+      data.creatorDirectory = data.creators.map((c) => {
+        const cSubs = subs.filter((s) => s.creator_id === c.id);
+        const cComms = comms.filter((cm) => cm.creator_id === c.id);
+        const cEvts = evts.filter((ev) => ev.creator_id === c.id);
+        return {
+          ...c,
+          avatar: c.avatar_url || '/products/image-10.jpg',
+          verifiedEmail: Boolean(c.verified_email),
+          accountStatus: c.account_status || 'active',
+          approvalStatus: c.approval_status || 'approved',
+          invitationStatus: c.invitation_status || 'accepted',
+          createdAt: c.created_at,
+          publishedCount: cSubs.filter((s) => ['Published', 'Approved'].includes(s.status)).length,
+          pendingCount: cSubs.filter((s) => ['Submitted', 'Under Review'].includes(s.status)).length,
+          totalSales: cComms.reduce((s, cm) => s + Number(cm.gross_amount || 0), 0),
+          views: cEvts.filter((e) => e.event_type === 'view').length,
+        };
+      });
+    }
+
+    if (method === 'GET' && subRoute.startsWith('/creators/submissions') && Array.isArray(data?.submissions)) {
+      data.submissions = data.submissions.map((s) => ({
+        ...s,
+        creatorName: s.creatorName || s.creator_name || '',
+        suggestedPrice: Number(s.suggestedPrice ?? s.suggested_price ?? 0),
+        adminFeedback: s.adminFeedback || s.admin_feedback || '',
+        rejectionReason: s.rejectionReason || s.rejection_reason || '',
+        recipeSuggestions: s.recipeSuggestions || s.recipe_suggestions || [],
+        creatorNotes: s.creatorNotes || s.creator_notes || '',
+        videoUrl: s.videoUrl || s.video_url || '',
+      }));
+    }
+
+    if (method !== 'GET' && method !== 'HEAD' && SHEETS_SYNC_PATH_RE.test(cleanPath)) {
+      triggerSheetsSync(`admin_${method.toLowerCase()}`);
+    }
+    return data;
+  }
+
   const res = await fetch(path, {
     credentials: 'include',
     headers: {
@@ -341,15 +270,14 @@ export async function adminFetch(path, options = {}) {
     ...options,
     body: options.body && typeof options.body !== 'string' ? JSON.stringify(options.body) : options.body,
   });
-  const ct = (res.headers.get('content-type') || '').toLowerCase();
-  if (res.status === 404 || res.status === 405 || !ct.includes('application/json')) {
-    return buildStaticFallback(path);
-  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(data.error || `Request failed (${res.status})`);
     err.status = res.status;
     throw err;
+  }
+  if (method !== 'GET' && method !== 'HEAD' && SHEETS_SYNC_PATH_RE.test(cleanPath)) {
+    triggerSheetsSync(`admin_${method.toLowerCase()}`);
   }
   return data;
 }
@@ -363,13 +291,44 @@ export function fileToDataUrl(file) {
   });
 }
 
-export async function uploadAdminFile(file) {
+async function uploadToLocalAdminFallback(file) {
   const dataUrl = await fileToDataUrl(file);
   return adminFetch('/api/admin/upload', {
     method: 'POST',
     body: { filename: file.name, dataUrl },
   });
 }
+
+export async function uploadAdminFile(file, options = {}) {
+  return uploadStorageAsset(file, {
+    bucket: options.bucket || STORAGE_BUCKETS.PRODUCT_IMAGES,
+    folder: options.folder || 'products',
+    userId: options.userId || '',
+    path: options.path || '',
+    upsert: options.upsert ?? true,
+    signedUrlExpiresIn: options.signedUrlExpiresIn || 3600,
+    localFallback: uploadToLocalAdminFallback,
+  });
+}
+
+export {
+  STORAGE_BUCKETS,
+  buildBatchCoaPath,
+  buildOrderInvoicePath,
+  buildProductGalleryPath,
+  buildProductPrimaryPath,
+  buildUserAvatarPath,
+  buildUserDocumentPath,
+  extractFileExtension,
+  getInvoiceSignedUrl,
+  resolveMediaUrl,
+  uploadCoaDocument,
+  uploadInvoicePdf,
+  uploadProductGalleryImage,
+  uploadProductImage,
+  uploadUserAvatar,
+  uploadUserDocument,
+};
 
 export const inr = (n) => `₹${Number(n || 0).toLocaleString('en-IN')}`;
 

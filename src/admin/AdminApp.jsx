@@ -34,7 +34,17 @@ import {
   X,
 } from 'lucide-react';
 import './admin.css';
+import blendsyHeaderMark from '../assets/blendsy-header-mark.png?inline';
 import { adminFetch, inr } from './adminApi';
+import { triggerSheetsSync } from '../services/sheetsSyncService';
+import {
+  hydrateSupabaseSession,
+  invokeEdgeFunction,
+  isSupabaseConfigured,
+  logUserSheetEvent,
+  signOutSupabaseWithSync,
+  supabase,
+} from '../services/supabaseClient';
 import { AdminDashboardView } from './AdminDashboardView';
 import { AdminContentStudio } from './AdminContentStudio';
 import { AdminStaffManagement } from './AdminStaffManagement';
@@ -172,6 +182,47 @@ function AdminLoginScreen({ onLoggedIn, initialMode = 'admin' }) {
     setError('');
     setLoading(true);
     try {
+      if (isSupabaseConfigured() && supabase) {
+        let loginEmail = identifier.trim().toLowerCase();
+        if (mode === 'staff' && !loginEmail.includes('@')) {
+          const resolved = await invokeEdgeFunction('auth-hooks/resolve-employee-id', {
+            method: 'POST',
+            body: { identifier: identifier.trim() },
+          });
+          loginEmail = String(resolved?.email || '').trim().toLowerCase();
+        }
+        if (!loginEmail) throw new Error('Valid work email or Employee ID is required.');
+
+        const { data: sbData, error: sbErr } = await supabase.auth.signInWithPassword({
+          email: loginEmail,
+          password,
+        });
+        if (sbErr || !sbData?.session) {
+          throw new Error(sbErr?.message || 'Invalid credentials.');
+        }
+
+        const hydrated = await hydrateSupabaseSession(sbData.session);
+        if (!hydrated.authenticated || hydrated.accountType !== 'admin') {
+          await supabase.auth.signOut().catch(() => {});
+          throw new Error('This account does not have Administrator or Staff portal privileges.');
+        }
+
+        await logUserSheetEvent('USER_LOGIN', sbData.user.id);
+        invokeEdgeFunction('auth-hooks/log-login', {
+          method: 'POST',
+          token: sbData.session.access_token,
+          body: {},
+        }).catch(() => {});
+
+        try {
+          sessionStorage.setItem('blendsy_tab_verified', '1');
+        } catch {
+          // ignore
+        }
+        onLoggedIn(hydrated.admin || hydrated.user, mode);
+        return;
+      }
+
       const endpoint = mode === 'staff' ? '/api/admin/auth/staff-login' : '/api/admin/auth/login';
       const payload = mode === 'staff'
         ? { identifier: identifier.trim(), password }
@@ -187,29 +238,6 @@ function AdminLoginScreen({ onLoggedIn, initialMode = 'admin' }) {
       }
       onLoggedIn(res.admin, mode);
     } catch (err) {
-      if (err?.status === 404 || err?.status === 405 || err?.isStaticPreview) {
-        const staticAdmin = {
-          id: 'adm-demo',
-          name: mode === 'staff' ? 'Blendsy Demo Staff' : 'Blendsy Demo Admin',
-          email: identifier.trim() || 'admin@blendsy.in',
-          role: 'super_admin',
-          isSuperAdmin: true,
-          isStaff: false,
-          staticPreview: true,
-          permissions: { all: { view: true, edit: true } },
-        };
-        try {
-          sessionStorage.setItem('blendsy_tab_verified', '1');
-          sessionStorage.setItem(
-            'blendsy_static_demo_session',
-            JSON.stringify({ authenticated: true, demoMode: true, accountType: 'admin', redirectTo: '/admin/dashboard', admin: staticAdmin }),
-          );
-        } catch {
-          // ignore
-        }
-        onLoggedIn(staticAdmin, mode);
-        return;
-      }
       setError(err.message || 'Authentication failed.');
     } finally {
       setLoading(false);
@@ -278,7 +306,7 @@ function AdminLoginScreen({ onLoggedIn, initialMode = 'admin' }) {
             id="admin-email"
             type={mode === 'staff' ? 'text' : 'email'}
             autoComplete="username"
-            placeholder={mode === 'staff' ? 'EMP-2026-001 or staff@blendsy.in' : 'admin@blendsy.in'}
+            placeholder={mode === 'staff' ? 'EMP-2026-001 or staff@blendsy.in' : 'connect.blendsy@gmail.com'}
             value={identifier}
             onChange={(e) => setIdentifier(e.target.value)}
             required
@@ -347,16 +375,33 @@ export function AdminApp({ onGlobalLogout, initialAdmin = null } = {}) {
   }, [toast]);
 
   useEffect(() => {
-    if (initialAdmin?.staticPreview) {
-      setAdmin(initialAdmin);
-      const curPath = window.location.pathname;
-      if (curPath === '/admin' || curPath === '/admin/' || curPath === '/admin/login' || curPath === '/admin/staff-login') {
-        window.history.replaceState({}, '', '/admin/dashboard');
-        setRoute('/admin/dashboard');
-      }
-      setChecking(false);
+    if (isSupabaseConfigured()) {
+      hydrateSupabaseSession()
+        .then((res) => {
+          if (!res?.authenticated || res.accountType !== 'admin') {
+            throw new Error('Not signed in as admin.');
+          }
+          const u = res.admin || res.user;
+          setAdmin(u);
+          const curPath = window.location.pathname;
+          if (curPath === '/admin' || curPath === '/admin/' || curPath === '/admin/login' || curPath === '/admin/staff-login') {
+            const defaultDest = u.isStaff ? '/admin/staff-dashboard' : '/admin/dashboard';
+            window.history.replaceState({}, '', defaultDest);
+            setRoute(defaultDest);
+          }
+        })
+        .catch(() => {
+          setAdmin(null);
+          const curPath = window.location.pathname;
+          if (curPath !== '/admin/login' && curPath !== '/admin/staff-login') {
+            window.history.replaceState({}, '', '/admin/login');
+            setRoute('/admin/login');
+          }
+        })
+        .finally(() => setChecking(false));
       return;
     }
+
     adminFetch('/api/admin/auth/me')
       .then((res) => {
         const u = res.admin;
@@ -373,11 +418,7 @@ export function AdminApp({ onGlobalLogout, initialAdmin = null } = {}) {
             .catch(() => { });
         }
       })
-      .catch((err) => {
-        if (initialAdmin && (err?.status === 404 || err?.isStaticPreview)) {
-          setAdmin({ ...initialAdmin, isSuperAdmin: true, role: 'super_admin', staticPreview: true });
-          return;
-        }
+      .catch(() => {
         setAdmin(null);
         const curPath = window.location.pathname;
         if (curPath !== '/admin/login' && curPath !== '/admin/staff-login') {
@@ -416,8 +457,11 @@ export function AdminApp({ onGlobalLogout, initialAdmin = null } = {}) {
   };
 
   const handleLogout = async () => {
+    await signOutSupabaseWithSync();
     await adminFetch('/api/admin/auth/logout', { method: 'POST' }).catch(() => {});
-    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
+    if (!isSupabaseConfigured()) {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
+    }
     setAdmin(null);
     if (onGlobalLogout) {
       onGlobalLogout();
@@ -439,7 +483,13 @@ export function AdminApp({ onGlobalLogout, initialAdmin = null } = {}) {
       <AdminLoginScreen
         initialMode={route === '/admin/staff-login' ? 'staff' : 'admin'}
         onLoggedIn={(u, loginMode) => {
+          try {
+            sessionStorage.setItem('blendsy_tab_verified', '1');
+          } catch {
+            // ignore
+          }
           setAdmin(u);
+          triggerSheetsSync('admin_signin');
           const dest = u.isStaff || loginMode === 'staff' ? '/admin/staff-dashboard' : '/admin/dashboard';
           navigate(dest);
           if (canViewModule(u, 'dashboard')) {
@@ -488,7 +538,7 @@ export function AdminApp({ onGlobalLogout, initialAdmin = null } = {}) {
       <aside className={`admin-sidebar ${collapsed ? 'collapsed' : ''} ${mobileOpen ? 'open' : ''}`}>
         <div className="admin-side-top">
           <div className="admin-side-brand">
-            <img src="/images/blendsy-header-mark.png" alt="Blendsy" className="admin-side-logo" />
+            <img src={blendsyHeaderMark} alt="Blendsy" className="admin-side-logo" />
             {!collapsed && (
               <div>
                 <b>BLENDSY</b>
@@ -551,11 +601,11 @@ export function AdminApp({ onGlobalLogout, initialAdmin = null } = {}) {
             <button
               type="button"
               className="admin-topbar-logo"
-              onClick={() => setSection('dashboard')}
+              onClick={() => navigate(admin?.isStaff ? '/admin/staff-dashboard' : '/admin/dashboard')}
               aria-label="Blendsy Admin Dashboard"
               title="Blendsy Admin Dashboard"
             >
-              <img src="/images/blendsy-header-mark.png" alt="Blendsy" />
+              <img src={blendsyHeaderMark} alt="Blendsy" />
             </button>
             <div className="admin-crumb-wrap">
               <div className="admin-topbar-title">{activeItem.label}</div>

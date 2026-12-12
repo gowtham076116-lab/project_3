@@ -1,6 +1,14 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Building2, Check, Eye, EyeOff, ShoppingBag, X } from 'lucide-react';
 import { Field, Logo } from './SharedUI';
+import { triggerSheetsSync } from '../services/sheetsSyncService';
+import {
+  hydrateSupabaseSession,
+  invokeEdgeFunction,
+  isSupabaseConfigured,
+  logUserSheetEvent,
+  supabase,
+} from '../services/supabaseClient';
 
 export function AuthScreen({ onAuthenticated, onContinueGuest, requireLogin = false, targetNotice = '', guestCart = [], guestWishlist = [] }) {
   const [tab, setTab] = useState('login'); // 'login' | 'register' | 'forgot' | 'reset'
@@ -38,6 +46,15 @@ export function AuthScreen({ onAuthenticated, onContinueGuest, requireLogin = fa
     if (tab === 'forgot') {
       setLoading(true);
       try {
+        if (isSupabaseConfigured() && supabase) {
+          const { error: resetErr } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
+            redirectTo: window.location.origin,
+          });
+          if (resetErr) throw new Error(resetErr.message || 'Could not send password reset email.');
+          setInfo('Password reset link & code sent to your email! Check your inbox (or spam) and click the link or paste the token below.');
+          setTab('reset');
+          return;
+        }
         const res = await fetch('/api/auth/forgot-password', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -57,10 +74,6 @@ export function AuthScreen({ onAuthenticated, onContinueGuest, requireLogin = fa
     }
 
     if (tab === 'reset') {
-      if (!resetToken.trim()) {
-        setError('Enter the reset token.');
-        return;
-      }
       if (password.length < 8) {
         setError('Password must be at least 8 characters.');
         return;
@@ -71,6 +84,24 @@ export function AuthScreen({ onAuthenticated, onContinueGuest, requireLogin = fa
       }
       setLoading(true);
       try {
+        if (isSupabaseConfigured() && supabase) {
+          const { data: sessData } = await supabase.auth.getSession();
+          if (!sessData?.session && resetToken.trim() && email.trim()) {
+            const { error: otpErr } = await supabase.auth.verifyOtp({
+              email: email.trim().toLowerCase(),
+              token: resetToken.trim(),
+              type: 'recovery',
+            });
+            if (otpErr) throw new Error(otpErr.message || 'Invalid or expired reset token.');
+          }
+          const { error: updErr } = await supabase.auth.updateUser({ password });
+          if (updErr) throw new Error(updErr.message || 'Password reset failed.');
+          setInfo('Password updated! Please sign in with your new password.');
+          setTab('login');
+          setPassword('');
+          setConfirmPassword('');
+          return;
+        }
         const res = await fetch('/api/auth/reset-password', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -102,6 +133,110 @@ export function AuthScreen({ onAuthenticated, onContinueGuest, requireLogin = fa
 
     setLoading(true);
     try {
+      // Force Supabase Auth whenever VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY are configured.
+      // Bypasses local Express/SQLite (/api/auth/*) so every user gets a real Supabase Auth UUID.
+      if (isSupabaseConfigured() && supabase) {
+        const cleanEmail = email.trim().toLowerCase();
+        if (!cleanEmail) {
+          throw new Error('Please enter your email address to continue.');
+        }
+
+        if (tab === 'register') {
+          const { data: sbData, error: sbErr } = await supabase.auth.signUp({
+            email: cleanEmail,
+            password,
+            options: {
+              data: {
+                name: name.trim(),
+                full_name: name.trim(),
+                phone: cleanPhone || '',
+                role: accountRole,
+              },
+            },
+          });
+
+          if (sbErr) throw new Error(sbErr.message || 'Registration failed.');
+          const newUserId = sbData?.user?.id || null;
+          if (!newUserId) {
+            throw new Error('Account could not be created. Please try again.');
+          }
+
+          // Upsert public.profiles + enqueue USER_SIGNUP into user_sheet_outbox + flush Sheets
+          await logUserSheetEvent('USER_SIGNUP', newUserId);
+
+          if (!sbData.session) {
+            setInfo('Account created! Please check your email to confirm your account, then sign in.');
+            setTab('login');
+            setPassword('');
+            setConfirmPassword('');
+            return;
+          }
+
+          if (accountRole === 'b2b' && companyName.trim()) {
+            await invokeEdgeFunction('auth-hooks/register-b2b', {
+              method: 'POST',
+              token: sbData.session.access_token,
+              body: {
+                companyName: companyName.trim(),
+                contactName: name.trim(),
+                phone: cleanPhone || '',
+                gstin: gstin.trim(),
+              },
+            }).catch(() => {});
+          }
+
+          const hydrated = await hydrateSupabaseSession(sbData.session);
+          onAuthenticated({
+            ...(hydrated.user || {
+              id: newUserId,
+              email: cleanEmail,
+              name: name.trim(),
+              phone: cleanPhone || '',
+              role: accountRole,
+            }),
+            accountType: hydrated.accountType || (accountRole === 'b2b' ? 'b2b' : 'customer'),
+            redirectTo: hydrated.redirectTo || '/',
+            isNew: true,
+          });
+          return;
+        }
+
+        // Login flow via Supabase Auth
+        const { data: sbData, error: sbErr } = await supabase.auth.signInWithPassword({
+          email: cleanEmail,
+          password,
+        });
+        if (sbErr) throw new Error(sbErr.message || 'Invalid email or password.');
+        if (!sbData?.session || !sbData?.user?.id) {
+          throw new Error('Could not establish session. Please verify your email and try again.');
+        }
+
+        await logUserSheetEvent('USER_LOGIN', sbData.user.id);
+        const hydrated = await hydrateSupabaseSession(sbData.session);
+        if (hydrated.accountType === 'admin') {
+          onAuthenticated({
+            accountType: 'admin',
+            redirectTo: hydrated.redirectTo || '/admin/dashboard',
+            admin: hydrated.admin || hydrated.user,
+          });
+          return;
+        }
+
+        onAuthenticated({
+          ...(hydrated.user || {
+            id: sbData.user.id,
+            email: cleanEmail,
+            name: sbData.user.user_metadata?.full_name || sbData.user.user_metadata?.name || cleanEmail.split('@')[0],
+            phone: sbData.user.user_metadata?.phone || '',
+            role: 'customer',
+          }),
+          accountType: hydrated.accountType || 'customer',
+          redirectTo: hydrated.redirectTo || '/',
+          isNew: false,
+        });
+        return;
+      }
+
       const endpoint = tab === 'register' ? '/api/auth/register' : '/api/auth/login';
       const payload =
         tab === 'register'
@@ -150,6 +285,7 @@ export function AuthScreen({ onAuthenticated, onContinueGuest, requireLogin = fa
         });
         if (adminRes.ok) {
           const adminData = await adminRes.json().catch(() => ({}));
+          triggerSheetsSync('admin_signin');
           onAuthenticated({
             accountType: 'admin',
             redirectTo: adminData.admin?.isStaff ? '/admin/staff-dashboard' : '/admin/dashboard',
@@ -160,6 +296,7 @@ export function AuthScreen({ onAuthenticated, onContinueGuest, requireLogin = fa
       }
 
       if (!res.ok) throw new Error(data.error || 'Authentication failed.');
+      triggerSheetsSync(tab === 'register' ? 'user_signup' : 'user_signin');
       if (data.accountType === 'admin') {
         onAuthenticated({
           accountType: 'admin',
@@ -411,7 +548,11 @@ export function AuthScreen({ onAuthenticated, onContinueGuest, requireLogin = fa
 }
 
 export function ExperienceSwitcherModal({ currentMode, onConfirm, onClose }) {
-  const [selected, setSelected] = useState(currentMode || 'D2C');
+  const [selected, setSelected] = useState(currentMode === 'B2B' ? 'B2B' : 'D2C');
+
+  useEffect(() => {
+    setSelected(currentMode === 'B2B' ? 'B2B' : 'D2C');
+  }, [currentMode]);
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Switch Experience">

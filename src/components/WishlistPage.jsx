@@ -18,7 +18,7 @@ export function WishlistPage({
 
   const items = useMemo(() => {
     const resolved = wishlist
-      .map((id) => allProducts.find((p) => p.id === id))
+      .map((id) => allProducts.find((p) => String(p.id) === String(id)))
       .filter(Boolean)
       .filter((p) => {
         if (filterBy === 'In Stock') return p.inStock !== false;
@@ -137,7 +137,7 @@ export function WishlistPage({
                         className="btn light sm"
                         style={{ flex: 1 }}
                         onClick={() => {
-                          setNotifyIds((old) => [...old, p.id]);
+                          setNotifyIds((old) => (old.includes(p.id) ? old : [...old, p.id]));
                           setToast('Restock alert saved locally (Demo).');
                         }}
                       >

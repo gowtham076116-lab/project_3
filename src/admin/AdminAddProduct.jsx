@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Archive, CheckCircle2, PackagePlus, Upload } from 'lucide-react';
-import { adminFetch, inr, uploadAdminFile } from './adminApi';
+import { adminFetch, buildProductPrimaryPath, extractFileExtension, inr, uploadAdminFile } from './adminApi';
 
 const CATEGORIES = [
   'Signature Masalas',
@@ -59,7 +59,12 @@ export function AdminAddProduct({ setToast, navigate }) {
   const handleImageUpload = async (file) => {
     if (!file) return;
     try {
-      const res = await uploadAdminFile(file);
+      const skuKey = form.sku || form.name || 'new-product';
+      const res = await uploadAdminFile(file, {
+        bucket: 'product-images',
+        folder: 'products',
+        path: buildProductPrimaryPath(skuKey, extractFileExtension(file, 'png')),
+      });
       setForm((f) => ({ ...f, image: res.url }));
       setToast?.('Product image uploaded.');
     } catch (e) {

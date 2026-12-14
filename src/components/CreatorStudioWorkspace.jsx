@@ -206,8 +206,13 @@ export function CreatorStudioWorkspace({
   onInviteAccepted,
   goHome,
   setToast,
+  notifications: liveNotifications = [],
+  onMarkNotificationRead,
+  onMarkAllNotificationsRead,
+  onRefreshNotifications,
 }) {
   const [workspace, setWorkspace] = useState(null);
+  const [notifFilter, setNotifFilter] = useState('all'); // 'all' | 'unread' | 'read'
   const [loading, setLoading] = useState(true);
   const [editingId, setEditingId] = useState(null);
   const [editingStatus, setEditingStatus] = useState('');
@@ -548,15 +553,40 @@ export function CreatorStudioWorkspace({
     }
   };
 
+  useEffect(() => {
+    if (section === 'Creator Notifications') {
+      onRefreshNotifications?.();
+      loadWorkspace();
+    }
+  }, [section]);
+
+  const mergedNotifications = (() => {
+    const byId = new Map();
+    for (const n of liveNotifications || []) {
+      if (n?.id) byId.set(String(n.id), n);
+    }
+    for (const n of workspace?.notifications || []) {
+      if (n?.id && !byId.has(String(n.id))) byId.set(String(n.id), n);
+    }
+    return Array.from(byId.values()).sort(
+      (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+    );
+  })();
+
   const markNotificationsRead = async (id = null) => {
     try {
-      if (isSupabaseConfigured()) {
+      if (id && onMarkNotificationRead) {
+        await onMarkNotificationRead(id);
+      } else if (!id && onMarkAllNotificationsRead) {
+        await onMarkAllNotificationsRead();
+      } else if (isSupabaseConfigured()) {
         await invokeEdgeFunction('creator-studio/notifications/read', {
           method: 'POST',
           body: id ? { id } : { markAll: true },
         });
       }
       setToast?.(id ? 'Notification marked as read.' : 'All notifications marked as read.');
+      onRefreshNotifications?.();
       loadWorkspace();
     } catch (err) {
       setToast?.(err.message || 'Could not update notifications.');
@@ -1356,59 +1386,106 @@ export function CreatorStudioWorkspace({
       })()}
 
       {/* SECTION 10: CREATOR NOTIFICATIONS */}
-      {section === 'Creator Notifications' && (
-        <div className="form-card" style={{ margin: 0, padding: 20 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 8, flexWrap: 'wrap' }}>
-            <h3 style={{ margin: 0 }}><Bell size={16} style={{ verticalAlign: -2 }} /> Creator Notifications</h3>
-            {(workspace?.notifications || []).some((n) => !n.is_read) && (
-              <button type="button" className="btn light sm" onClick={() => markNotificationsRead()}>
-                Mark all read
+      {section === 'Creator Notifications' && (() => {
+        const unreadCount = mergedNotifications.filter((n) => !n.is_read).length;
+        const readCount = mergedNotifications.length - unreadCount;
+        const visibleNotifs =
+          notifFilter === 'unread'
+            ? mergedNotifications.filter((n) => !n.is_read)
+            : notifFilter === 'read'
+              ? mergedNotifications.filter((n) => Boolean(n.is_read))
+              : mergedNotifications;
+        return (
+          <div className="form-card" style={{ margin: 0, padding: 20 }} data-testid="creator-notifications-section">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 8, flexWrap: 'wrap' }}>
+              <h3 style={{ margin: 0 }}>
+                <Bell size={16} style={{ verticalAlign: -2 }} /> Creator Notifications ({mergedNotifications.length})
+              </h3>
+              {unreadCount > 0 && (
+                <button type="button" className="btn light sm" onClick={() => markNotificationsRead()}>
+                  Mark all read
+                </button>
+              )}
+            </div>
+
+            <div className="chips" style={{ marginTop: 0, marginBottom: 14 }}>
+              <button
+                type="button"
+                className={notifFilter === 'all' ? 'chip active' : 'chip'}
+                onClick={() => setNotifFilter('all')}
+              >
+                All ({mergedNotifications.length})
               </button>
-            )}
-          </div>
-          {(workspace?.notifications || []).length === 0 ? (
-            <p className="muted">You are all caught up — no unread creator alerts.</p>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {workspace.notifications.map((n) => (
-                <div
-                  key={n.id}
-                  style={{
-                    padding: 12,
-                    borderRadius: 10,
-                    background: n.is_read ? '#faf6f0' : '#fff7eb',
-                    border: `1px solid ${n.is_read ? '#eadfd1' : '#f2d5a7'}`,
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'flex-start',
-                    gap: 10,
-                  }}
-                >
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                      <span style={{ fontWeight: 700, fontSize: 13.5 }}>{n.title}</span>
-                      {!n.is_read && <span className="pill-badge" style={statusBadgeStyle('Submitted')}>New</span>}
-                    </div>
-                    <div className="muted" style={{ fontSize: 12.5, marginTop: 3 }}>
-                      {n.description || n.message || ''}
-                    </div>
-                    {n.created_at && (
-                      <div className="muted tiny" style={{ marginTop: 4 }}>
-                        {String(n.created_at).slice(0, 10)}
+              <button
+                type="button"
+                className={notifFilter === 'unread' ? 'chip active' : 'chip'}
+                onClick={() => setNotifFilter('unread')}
+              >
+                Unread ({unreadCount})
+              </button>
+              <button
+                type="button"
+                className={notifFilter === 'read' ? 'chip active' : 'chip'}
+                onClick={() => setNotifFilter('read')}
+              >
+                Read ({readCount})
+              </button>
+            </div>
+
+            {visibleNotifs.length === 0 ? (
+              <p className="muted">
+                {notifFilter === 'unread'
+                  ? 'You are all caught up — no unread creator alerts.'
+                  : 'No notifications yet. Product approvals, customer messages, bills, and support replies will appear here.'}
+              </p>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }} data-testid="creator-notifications-list">
+                {visibleNotifs.map((n) => (
+                  <div
+                    key={n.id}
+                    style={{
+                      padding: 12,
+                      borderRadius: 10,
+                      background: n.is_read ? '#faf6f0' : '#fff7eb',
+                      border: `1px solid ${n.is_read ? '#eadfd1' : '#f2d5a7'}`,
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'flex-start',
+                      gap: 10,
+                    }}
+                  >
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <span style={{ fontWeight: 700, fontSize: 13.5 }}>{n.title}</span>
+                        {!n.is_read && <span className="pill-badge" style={statusBadgeStyle('Submitted')}>New</span>}
                       </div>
+                      <div className="muted" style={{ fontSize: 12.5, marginTop: 3 }}>
+                        {n.description || n.message || ''}
+                      </div>
+                      {n.created_at && (
+                        <div className="muted tiny" style={{ marginTop: 4 }}>
+                          {new Date(n.created_at).toLocaleString('en-IN', {
+                            day: '2-digit',
+                            month: 'short',
+                            year: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </div>
+                      )}
+                    </div>
+                    {!n.is_read && (
+                      <button type="button" className="text-link" onClick={() => markNotificationsRead(n.id)}>
+                        Mark read
+                      </button>
                     )}
                   </div>
-                  {!n.is_read && (
-                    <button type="button" className="text-link" onClick={() => markNotificationsRead(n.id)}>
-                      Mark read
-                    </button>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* SECTION 11: CREATOR PROFILE AND SETTINGS */}
       {section === 'Creator Profile and Settings' && (

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import blendsyHeaderMark from './assets/blendsy-header-mark.png?inline';
 import { triggerSheetsSync } from './services/sheetsSyncService';
@@ -113,10 +113,16 @@ import {
 import { CREATOR_NAV_SECTIONS, CreatorStudioWorkspace } from './components/CreatorStudioWorkspace';
 import { WishlistPage } from './components/WishlistPage';
 import { CareersPage, CompanyInfoPage } from './components/CareersAndInfoPages';
-import { FreshGalleryPage } from './components/FreshGalleryPage';
+const FreshGalleryPage = lazy(() =>
+  import('./components/FreshGalleryPage').then((m) => ({ default: m.FreshGalleryPage }))
+);
 import { NotificationsPage } from './components/NotificationsPage';
-import { BlendLabFlow } from './components/BlendLabFlow';
-import { AdminApp } from './admin/AdminApp';
+const BlendLabFlow = lazy(() =>
+  import('./components/BlendLabFlow').then((m) => ({ default: m.BlendLabFlow }))
+);
+const AdminApp = lazy(() =>
+  import('./admin/AdminApp').then((m) => ({ default: m.AdminApp }))
+);
 
 const safeParse = (key, fallback) => {
   try {
@@ -213,9 +219,29 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
 
   const [notifications, setNotifications] = useState([]);
   const [notificationsLoading, setNotificationsLoading] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const notifWrapRef = useRef(null);
+
+  useEffect(() => {
+    if (!notifOpen) return undefined;
+    const onOutside = (e) => {
+      if (notifWrapRef.current && !notifWrapRef.current.contains(e.target)) {
+        setNotifOpen(false);
+      }
+    };
+    const onEsc = (e) => {
+      if (e.key === 'Escape') setNotifOpen(false);
+    };
+    document.addEventListener('mousedown', onOutside);
+    document.addEventListener('keydown', onEsc);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('keydown', onEsc);
+    };
+  }, [notifOpen]);
 
   const loadNotifications = () => {
-    setNotificationsLoading(true);
+    setNotificationsLoading((prev) => (notifications.length === 0 ? true : prev));
     if (isSupabaseConfigured() && supabase && user?.id) {
       Promise.resolve(
         supabase
@@ -248,7 +274,42 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
   };
 
   useEffect(() => {
-    if (user?.id) loadNotifications();
+    if (!user?.id) return undefined;
+    loadNotifications();
+
+    const onFocus = () => loadNotifications();
+    window.addEventListener('focus', onFocus);
+
+    let channel = null;
+    if (isSupabaseConfigured() && supabase) {
+      channel = supabase
+        .channel(`user-notifs-${user.id}`)
+        .on(
+          'postgres_changes',
+          {
+            event: 'INSERT',
+            schema: 'public',
+            table: 'user_notifications',
+            filter: `user_id=eq.${user.id}`,
+          },
+          (payload) => {
+            if (payload?.new) {
+              setNotifications((prev) => {
+                if (prev.some((n) => n.id === payload.new.id)) return prev;
+                return [payload.new, ...prev];
+              });
+            }
+          }
+        )
+        .subscribe();
+    }
+
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      if (channel && supabase) {
+        supabase.removeChannel(channel);
+      }
+    };
   }, [user?.id]);
 
   const unreadNotifCount = useMemo(
@@ -362,16 +423,55 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               ? 4
               : /pack/i.test(statusText)
                 ? 3
-                : /cancel/i.test(statusText)
-                  ? 0
-                  : 1;
+                : /process/i.test(statusText)
+                  ? 2
+                  : /cancel/i.test(statusText)
+                    ? 0
+                    : /paid/i.test(String(srv.payment_status || ''))
+                      ? 1
+                      : 0;
+
+    const statusToStep = {
+      'Order Placed': 0,
+      Pending: 0,
+      'Payment Confirmed': 1,
+      Paid: 1,
+      'Order Processing': 2,
+      Packed: 3,
+      Shipped: 4,
+      'Out for Delivery': 5,
+      Delivered: 6,
+    };
+    const timestamps = {};
+    if (srv.created_at) {
+      timestamps[0] = new Date(srv.created_at).toLocaleString('en-IN', {
+        day: '2-digit',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    }
+    if (Array.isArray(srv.order_status_history)) {
+      for (const h of srv.order_status_history) {
+        const stIdx = statusToStep[String(h.status || '')];
+        if (stIdx !== undefined && h.created_at) {
+          timestamps[stIdx] = new Date(h.created_at).toLocaleString('en-IN', {
+            day: '2-digit',
+            month: 'short',
+            hour: '2-digit',
+            minute: '2-digit',
+          });
+        }
+      }
+    }
+
     return {
       id: srv.id,
       user_id: srv.user_id,
       userId: srv.user_id,
       invoice_storage_path: srv.invoice_storage_path || '',
       date: srv.created_at ? new Date(srv.created_at).toLocaleDateString('en-IN') : new Date().toLocaleDateString('en-IN'),
-      expectedDelivery: srv.estimated_delivery || '',
+      expectedDelivery: srv.estimated_delivery || '3–5 business days',
       items: (srv.order_items || srv.items || []).map((it) => {
         const matchedProd = liveProducts.find(
           (p) => (it.product_id && Number(p.id) === Number(it.product_id)) || p.name === it.name
@@ -387,11 +487,14 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
           palette: matchedProd?.palette || 'cacao',
         };
       }),
+      subtotal: Number(srv.subtotal || 0),
+      gstTax: Number(srv.gst_tax ?? srv.gstTax ?? 0),
+      couponCode: srv.coupon_code || '',
       total: Number(srv.total || 0),
       discount: Number(srv.discount || 0),
       deliveryFee: Number(srv.delivery_fee || 0),
       delivery: srv.delivery_address || srv.delivery || {},
-      paymentMethod: srv.payment_method || 'Cash on Delivery',
+      paymentMethod: srv.payment_method || 'Razorpay',
       paymentStatus: srv.payment_status || 'Pending',
       paymentState:
         statusText === 'Cancelled' || /cancel|fail|refund/i.test(String(srv.payment_status || ''))
@@ -402,6 +505,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
       cancelled: statusText === 'Cancelled' || /cancel/i.test(String(srv.payment_status || '')),
       returnStatus: srv.return_reason ? 'Return Requested' : '',
       trackingStep: inferredStep,
+      timestamps,
       deliveryStatus: statusText,
       status: statusText,
       courier: srv.courier || '',
@@ -600,13 +704,40 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
     const title = opts.title || 'Blendsy Update';
     const type = opts.type || 'general';
     const destination = opts.destination || '';
-    const tempId = 'notif-' + Date.now();
+    const tempId = 'notif-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
     const createdAt = new Date().toISOString();
     setNotifications((old) => [
       { id: tempId, title, description: text, type, destination, is_read: false, created_at: createdAt },
       ...old,
     ]);
-    if (isSupabaseConfigured()) return;
+    if (isSupabaseConfigured()) {
+      if (supabase && user?.id) {
+        Promise.resolve(
+          supabase
+            .from('user_notifications')
+            .insert({
+              user_id: user.id,
+              title: String(title).slice(0, 160),
+              description: String(text || '').slice(0, 500),
+              type,
+              destination,
+              is_read: false,
+            })
+            .select('*')
+            .single()
+        )
+          .then(({ data }) => {
+            if (data?.id) {
+              setNotifications((old) => {
+                const withoutDup = old.filter((n) => n.id !== data.id);
+                return withoutDup.map((n) => (n.id === tempId ? data : n));
+              });
+            }
+          })
+          .catch(() => {});
+      }
+      return;
+    }
     fetch('/api/notifications', {
       method: 'POST',
       credentials: 'same-origin',
@@ -626,6 +757,21 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
   const ROOT_B2B_TABS = ['Business overview', 'Inventory', 'Samples', 'Bulk orders', 'Request a quote', 'Private label'];
 
   const go = (p) => {
+    const isAlreadyCreator = Boolean(user?.isVerifiedCreator || registeredCreator);
+    if (p === 'Creator registration' && isAlreadyCreator) {
+      setMode('CREATOR');
+      localStorage.setItem('blendsy-mode', 'CREATOR');
+      if (!window.location.pathname.startsWith('/creator')) {
+        window.history.pushState({}, '', '/creator');
+      }
+      setPage('Creator Dashboard');
+      setMobileOpen(false);
+      return;
+    }
+    if (p === 'All Notifications') {
+      loadNotifications();
+      setNotifOpen(false);
+    }
     const isCreatorPage = p === 'Creator dashboard' || CREATOR_NAV_SECTIONS.includes(p);
     if (isCreatorPage && user?.isVerifiedCreator) {
       if (mode !== 'CREATOR') {
@@ -1172,13 +1318,15 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
     return () => window.removeEventListener('message', onMessage);
   }, [user?.id, mode]);
 
-  const submitOrder = ({
+  const submitOrder = async ({
     delivery,
     deliveryOption,
     paymentMethod,
+    preferredMethod,
     paymentState = 'Confirmed',
     couponCode = '',
     discount,
+    gstTax = 0,
     deliveryFee,
     total,
     unpricedCount,
@@ -1186,8 +1334,112 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
     const expDate = new Date(
       Date.now() + (deliveryOption === 'express' ? 2 : 4) * 86400000
     ).toLocaleDateString('en-IN');
-    const tempId = 'BL-' + Date.now().toString().slice(-6);
     const cartSnapshot = [...cart];
+
+    // Force Supabase order creation (checkout-order/create -> strict address check + atomic stock + user_notifications + Sheets)
+    if (isSupabaseConfigured()) {
+      const sbOrder = await createSupabaseOrder({
+        channel: mode === 'B2B' ? 'B2B' : 'D2C',
+        items: cartSnapshot,
+        deliveryAddress: {
+          name: delivery?.name || user?.name || profile?.name || 'Blendsy Customer',
+          email: delivery?.email || user?.email || profile?.email || '',
+          phone: delivery?.phone || user?.phone || profile?.phone || '',
+          line1: delivery?.address || delivery?.line1 || '',
+          address: delivery?.address || delivery?.line1 || '',
+          city: delivery?.city || '',
+          state: delivery?.state || '',
+          pincode: delivery?.pin || delivery?.pincode || '',
+          pin: delivery?.pin || delivery?.pincode || '',
+          formatted_address: delivery?.formatted_address || '',
+        },
+        deliveryOption,
+        couponCode: couponCode || '',
+        paymentMethod,
+      });
+
+      const resolvedOrder = {
+        id: sbOrder.order_id,
+        _optimistic: false,
+        user_id: user?.id || '',
+        userId: user?.id || 'guest',
+        date: new Date().toLocaleDateString('en-IN'),
+        expectedDelivery: expDate,
+        items: cartSnapshot,
+        subtotal: Number(sbOrder.subtotal ?? Math.max(0, Number(total || 0) - Number(gstTax || 0) - Number(deliveryFee || 0) + Number(discount || 0))),
+        gstTax: Number(sbOrder.gst_tax ?? gstTax ?? 0),
+        couponCode: couponCode || '',
+        total: Number(sbOrder.total ?? total),
+        discount: Number(sbOrder.discount ?? discount ?? 0),
+        deliveryFee: Number(sbOrder.delivery_fee ?? deliveryFee ?? 0),
+        unpricedCount,
+        delivery,
+        paymentMethod,
+        paymentState: sbOrder.payment_status === 'Paid' ? 'Confirmed' : 'To Pay',
+        paymentStatus: sbOrder.payment_status || (paymentMethod === 'Cash on Delivery' ? 'COD_Pending' : 'pending_razorpay'),
+        trackingStep: sbOrder.payment_status === 'Paid' ? 1 : 0,
+        deliveryStatus: 'Order Placed',
+        status: 'Order Placed',
+      };
+
+      setOrders((prev) => [resolvedOrder, ...prev.filter((x) => x.id !== resolvedOrder.id)]);
+      setCart([]);
+      loadNotifications();
+
+      // Auto-activate live Razorpay Checkout whenever server returns a live Razorpay order
+      if (sbOrder.requiresOnlinePayment && sbOrder.razorpayOrderId) {
+        launchLiveRazorpayCheckout({
+          orderId: sbOrder.order_id,
+          razorpayOrderId: sbOrder.razorpayOrderId,
+          amountPaise: sbOrder.amountPaise || sbOrder.amount_paise,
+          currency: sbOrder.currency || 'INR',
+          keyId: sbOrder.keyId,
+          preferredMethod,
+          customer: {
+            name: delivery?.name || user?.name || profile?.name || '',
+            email: delivery?.email || user?.email || profile?.email || '',
+            phone: delivery?.phone || user?.phone || profile?.phone || '',
+          },
+          onVerified: () => {
+            setToast(`Payment verified for order ${sbOrder.order_id}.`);
+            loadNotifications();
+            fetchSupabaseCustomerOrders()
+              .then((sbOrders) => {
+                if (Array.isArray(sbOrders) && sbOrders.length > 0) {
+                  setOrders(sbOrders.map(mapSupabaseOrder));
+                }
+              })
+              .catch(() => {});
+          },
+          onCancelled: () => {
+            setToast(`Payment cancelled for order ${sbOrder.order_id}.`);
+            fetchSupabaseCustomerOrders()
+              .then((sbOrders) => {
+                if (Array.isArray(sbOrders)) {
+                  setOrders(sbOrders.map(mapSupabaseOrder));
+                }
+              })
+              .catch(() => {});
+          },
+          onError: (payErr) => {
+            setToast(payErr?.message || 'Payment verification failed. Please retry from My Orders.');
+          },
+        }).catch(() => {});
+      }
+
+      // Refresh authoritative order list from Supabase
+      fetchSupabaseCustomerOrders()
+        .then((sbOrders) => {
+          if (Array.isArray(sbOrders) && sbOrders.length > 0) {
+            setOrders(sbOrders.map(mapSupabaseOrder));
+          }
+        })
+        .catch(() => {});
+
+      return resolvedOrder;
+    }
+
+    const tempId = 'BL-' + Date.now().toString().slice(-6);
     const o = {
       id: tempId,
       _optimistic: true,
@@ -1198,6 +1450,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
       items: cartSnapshot,
       total,
       discount,
+      gstTax,
       deliveryFee,
       unpricedCount,
       delivery,
@@ -1208,107 +1461,14 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
           ? 'Pending'
           : paymentMethod === 'Cash on Delivery'
             ? 'COD_Pending'
-            : 'Pending',
+            : 'pending_razorpay',
       trackingStep: paymentState === 'To Pay' ? 0 : 1,
       deliveryStatus: TRACKING_STAGES[paymentState === 'To Pay' ? 0 : 1],
-      status:
-        paymentState === 'To Pay'
-          ? 'Awaiting Payment'
-          : 'Order Placed',
+      status: paymentState === 'To Pay' ? 'Awaiting Payment' : 'Order Placed',
     };
     setOrders((prev) => [o, ...prev]);
     setCart([]);
     pushNotification(`Order ${tempId} placed (${o.paymentStatus}).`);
-
-    // Force Supabase order creation (checkout-order/create -> public.orders + order_items -> trg_orders_sheet_sync -> Sheets)
-    if (isSupabaseConfigured()) {
-      createSupabaseOrder({
-        channel: mode === 'B2B' ? 'B2B' : 'D2C',
-        items: cartSnapshot,
-        deliveryAddress: {
-          name: delivery?.name || user?.name || profile?.name || 'Blendsy Customer',
-          email: delivery?.email || user?.email || profile?.email || '',
-          phone: delivery?.phone || user?.phone || profile?.phone || '',
-          line1: delivery?.address || delivery?.line1 || '',
-          city: delivery?.city || '',
-          state: delivery?.state || '',
-          pincode: delivery?.pin || delivery?.pincode || '',
-        },
-        deliveryOption,
-        couponCode: couponCode || '',
-        paymentMethod,
-      })
-        .then((sbOrder) => {
-          if (sbOrder?.order_id) {
-            setOrders((prev) =>
-              prev.map((item) =>
-                item.id === tempId
-                  ? {
-                      ...item,
-                      _optimistic: false,
-                      id: sbOrder.order_id,
-                      total: Number(sbOrder.total ?? item.total),
-                      discount: Number(sbOrder.discount ?? item.discount),
-                      deliveryFee: Number(sbOrder.delivery_fee ?? item.deliveryFee),
-                      paymentStatus: sbOrder.payment_status || item.paymentStatus,
-                    }
-                  : item
-              )
-            );
-            // Auto-activate live Razorpay Checkout whenever server returns a live Razorpay order
-            if (sbOrder.requiresOnlinePayment && sbOrder.razorpayOrderId) {
-              launchLiveRazorpayCheckout({
-                orderId: sbOrder.order_id,
-                razorpayOrderId: sbOrder.razorpayOrderId,
-                amountPaise: sbOrder.amountPaise || sbOrder.amount_paise,
-                currency: sbOrder.currency || 'INR',
-                keyId: sbOrder.keyId,
-                customer: {
-                  name: delivery?.name || user?.name || profile?.name || '',
-                  email: delivery?.email || user?.email || profile?.email || '',
-                  phone: delivery?.phone || user?.phone || profile?.phone || '',
-                },
-                onVerified: () => {
-                  setToast(`Payment verified for order ${sbOrder.order_id}.`);
-                  fetchSupabaseCustomerOrders()
-                    .then((sbOrders) => {
-                      if (Array.isArray(sbOrders) && sbOrders.length > 0) {
-                        setOrders(sbOrders.map(mapSupabaseOrder));
-                      }
-                    })
-                    .catch(() => {});
-                },
-                onCancelled: () => {
-                  setToast(`Payment cancelled for order ${sbOrder.order_id}.`);
-                  fetchSupabaseCustomerOrders()
-                    .then((sbOrders) => {
-                      if (Array.isArray(sbOrders)) {
-                        setOrders(sbOrders.map(mapSupabaseOrder));
-                      }
-                    })
-                    .catch(() => {});
-                },
-                onError: (payErr) => {
-                  setToast(payErr?.message || 'Payment verification failed. Please retry from My Orders.');
-                },
-              }).catch(() => {});
-            }
-
-            // Also refresh authoritative order list from Supabase so My Orders always matches DB
-            fetchSupabaseCustomerOrders()
-              .then((sbOrders) => {
-                if (Array.isArray(sbOrders) && sbOrders.length > 0) {
-                  setOrders(sbOrders.map(mapSupabaseOrder));
-                }
-              })
-              .catch(() => {});
-          }
-        })
-        .catch((err) => {
-          setToast(err?.message || 'Could not save order to Supabase. Please sign in and retry.');
-        });
-      return o;
-    }
 
     // Local SQLite fallback ONLY when Supabase is not configured
     fetch('/api/orders', {
@@ -2220,31 +2380,194 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
                 );
               })()}
             </button>
-            <button
-              type="button"
-              className="icon-btn notif-bell-btn"
-              aria-label="Notifications"
-              data-testid="header-notif-bell"
-              onClick={() => go('All Notifications')}
-            >
-              <AnimatedIcon
-                src="/animated icon/notification.mp4"
-                fallback={Bell}
-                size={21}
-                active={page === 'All Notifications' || unreadNotifCount > 0}
-              />
-              {unreadNotifCount > 0 && (
-                <span className="notif-count-badge num-tabular" data-testid="notif-unread-badge">
-                  {unreadNotifCount > 9 ? '9+' : unreadNotifCount}
-                </span>
+            <div ref={notifWrapRef} style={{ position: 'relative', display: 'inline-flex' }}>
+              <button
+                type="button"
+                className="icon-btn notif-bell-btn"
+                aria-label="Notifications"
+                aria-expanded={notifOpen}
+                data-testid="header-notif-bell"
+                onClick={() => {
+                  const next = !notifOpen;
+                  setNotifOpen(next);
+                  if (next) loadNotifications();
+                }}
+              >
+                <AnimatedIcon
+                  src="/animated icon/notification.mp4"
+                  fallback={Bell}
+                  size={21}
+                  active={page === 'All Notifications' || unreadNotifCount > 0}
+                />
+                {unreadNotifCount > 0 && (
+                  <span className="notif-count-badge num-tabular" data-testid="notif-unread-badge">
+                    {unreadNotifCount > 9 ? '9+' : unreadNotifCount}
+                  </span>
+                )}
+              </button>
+
+              {notifOpen && (
+                <div
+                  data-testid="header-notif-popover"
+                  role="dialog"
+                  aria-label="Recent notifications"
+                  style={{
+                    position: 'absolute',
+                    top: 'calc(100% + 10px)',
+                    right: 0,
+                    width: 'min(360px, 90vw)',
+                    background: '#fffdf9',
+                    border: '1px solid #e6dccf',
+                    borderRadius: 14,
+                    boxShadow: '0 14px 36px rgba(41, 32, 29, 0.16)',
+                    zIndex: 120,
+                    overflow: 'hidden',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '12px 14px',
+                      borderBottom: '1px solid #efe6da',
+                      background: '#faf4ec',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <b style={{ fontSize: 13.5, color: '#29201D' }}>Notifications</b>
+                      {unreadNotifCount > 0 && (
+                        <span
+                          className="num-tabular"
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 700,
+                            background: '#B64B35',
+                            color: '#fff',
+                            borderRadius: 999,
+                            padding: '1px 7px',
+                          }}
+                        >
+                          {unreadNotifCount} new
+                        </span>
+                      )}
+                    </div>
+                    {unreadNotifCount > 0 && (
+                      <button
+                        type="button"
+                        className="text-link"
+                        style={{ fontSize: 11.5 }}
+                        onClick={() => markAllNotificationsRead()}
+                      >
+                        Mark all read
+                      </button>
+                    )}
+                  </div>
+
+                  <div style={{ maxHeight: 320, overflowY: 'auto' }}>
+                    {notifications.length === 0 ? (
+                      <div style={{ padding: '22px 16px', textAlign: 'center', fontSize: 12.5, color: '#7a6b60' }}>
+                        No notifications yet. Order bills, shipment updates, and Blend Lab alerts appear here.
+                      </div>
+                    ) : (
+                      notifications.slice(0, 8).map((n) => {
+                        const isUnread = !n.is_read;
+                        return (
+                          <button
+                            key={n.id}
+                            type="button"
+                            onClick={async () => {
+                              if (isUnread) await markNotificationRead(n.id);
+                              setNotifOpen(false);
+                              if (n.destination) go(n.destination);
+                              else go('All Notifications');
+                            }}
+                            style={{
+                              width: '100%',
+                              textAlign: 'left',
+                              border: 0,
+                              borderBottom: '1px solid #f1e9de',
+                              background: isUnread ? '#fff7f2' : '#fffdf9',
+                              padding: '10px 14px',
+                              cursor: 'pointer',
+                              display: 'block',
+                              fontFamily: 'inherit',
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 2 }}>
+                              {isUnread && (
+                                <span
+                                  style={{
+                                    width: 7,
+                                    height: 7,
+                                    borderRadius: 999,
+                                    background: '#B64B35',
+                                    flexShrink: 0,
+                                  }}
+                                />
+                              )}
+                              <b style={{ fontSize: 12.5, color: '#29201D', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {n.title}
+                              </b>
+                            </div>
+                            <div
+                              style={{
+                                fontSize: 12,
+                                color: '#64564d',
+                                lineHeight: 1.35,
+                                display: '-webkit-box',
+                                WebkitLineClamp: 2,
+                                WebkitBoxOrient: 'vertical',
+                                overflow: 'hidden',
+                              }}
+                            >
+                              {n.description}
+                            </div>
+                            {n.created_at && (
+                              <div style={{ fontSize: 10.5, color: '#948377', marginTop: 3 }}>
+                                {new Date(n.created_at).toLocaleString('en-IN', {
+                                  day: '2-digit',
+                                  month: 'short',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </div>
+                            )}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div style={{ padding: '9px 14px', borderTop: '1px solid #efe6da', background: '#faf4ec', textAlign: 'center' }}>
+                    <button
+                      type="button"
+                      className="text-link"
+                      data-testid="notif-popover-view-all"
+                      style={{ fontSize: 12.5, fontWeight: 700 }}
+                      onClick={() => go('All Notifications')}
+                    >
+                      View All Notifications ({notifications.length}) →
+                    </button>
+                  </div>
+                </div>
               )}
-            </button>
+            </div>
             <button
               type="button"
               className="avatar"
               aria-label="Account profile"
               data-testid="header-profile-btn"
-              onClick={() => go(mode === 'B2B' ? 'Business profile' : 'Profile')}
+              onClick={() => {
+                if (mode !== 'D2C') {
+                  setMode('D2C');
+                  localStorage.setItem('blendsy-mode', 'D2C');
+                  if (window.location.pathname.startsWith('/creator')) {
+                    window.history.pushState({}, '', '/');
+                  }
+                }
+                go('Profile');
+              }}
             >
               {user?.name ? user.name[0].toUpperCase() : mode === 'B2B' ? 'B' : 'D'}
             </button>
@@ -2263,6 +2586,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
         )}
 
         <div className="page-wrap">
+          <Suspense fallback={null}>
           {mode === 'D2C' &&
             ['Home', 'Explore', 'Fresh Gallery', 'Blend Creators', 'Recipes'].includes(page) &&
             liveBanners.find((b) => b.placement === 'shared_announcement') && (() => {
@@ -2303,6 +2627,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               liveBanners={liveBanners}
               liveCollections={liveCollections}
               trackEvent={trackEvent}
+              isVerifiedCreator={Boolean(user?.isVerifiedCreator || registeredCreator)}
             />
           )}
 
@@ -2363,7 +2688,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               }}
               goRegister={() => go('Creator registration')}
               goDashboard={() => choose('CREATOR')}
-              isRegisteredCreator={Boolean(registeredCreator)}
+              isRegisteredCreator={Boolean(user?.isVerifiedCreator || registeredCreator)}
             />
           )}
 
@@ -2391,7 +2716,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
             />
           )}
 
-          {page === 'Creator registration' && (
+          {page === 'Creator registration' && !user?.isVerifiedCreator && !registeredCreator && (
             <CreatorRegisterPage
               onSubmitCreator={handleRegisterCreator}
               goDashboard={() => choose('CREATOR')}
@@ -2408,6 +2733,10 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               onInviteAccepted={refreshAuthSession}
               goHome={() => choose('D2C')}
               setToast={setToast}
+              notifications={notifications}
+              onMarkNotificationRead={markNotificationRead}
+              onMarkAllNotificationsRead={markAllNotificationsRead}
+              onRefreshNotifications={loadNotifications}
             />
           )}
 
@@ -2515,6 +2844,8 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               setMethods={setPaymentMethods}
               setToast={setToast}
               user={user}
+              orders={orders}
+              go={go}
             />
           )}
 
@@ -2541,6 +2872,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               user={user}
               onRequireAuth={() => setAuthMode(true)}
               liveProducts={liveProducts}
+              onRefreshNotifications={loadNotifications}
             />
           )}
 
@@ -2590,6 +2922,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               liveBanners={liveBanners}
               liveCollections={liveCollections}
               trackEvent={trackEvent}
+              isVerifiedCreator={Boolean(user?.isVerifiedCreator || registeredCreator)}
             />
           )}
 
@@ -2785,6 +3118,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               </form>
             </>
           )}
+          </Suspense>
         </div>
 
         <footer className="footer">
@@ -2807,15 +3141,18 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
             </div>
             <div className="footer-col">
               <b>Discover</b>
-              {!user?.isVerifiedCreator && (
-                <button type="button" onClick={() => go('Blend Creators')}>Blend Creators</button>
+              {!(user?.isVerifiedCreator || registeredCreator) ? (
+                <>
+                  <button type="button" onClick={() => go('Blend Creators')}>Blend Creators</button>
+                  <button type="button" onClick={() => go('Creator registration')}>
+                    Become a Creator
+                  </button>
+                </>
+              ) : (
+                <button type="button" onClick={() => choose('CREATOR')}>
+                  Creator Studio
+                </button>
               )}
-              <button
-                type="button"
-                onClick={() => (user?.isVerifiedCreator ? choose('CREATOR') : go('Creator registration'))}
-              >
-                Become a Creator
-              </button>
               <button type="button" onClick={() => go('My Blend')}>My Blend</button>
             </div>
             <div className="footer-col">
@@ -3047,7 +3384,11 @@ function RootPortalSwitch() {
   };
 
   if (isDedicatedAdminLogin && (!session?.authenticated || forceLoginPrompt)) {
-    return <AdminApp onGlobalLogout={handleGlobalLogout} />;
+    return (
+      <Suspense fallback={<div className="auth-shell"><div className="auth-card" style={{ textAlign: 'center', padding: 36 }}><Logo /><p className="muted" style={{ marginTop: 14 }}>Loading Admin Portal...</p></div></div>}>
+        <AdminApp onGlobalLogout={handleGlobalLogout} />
+      </Suspense>
+    );
   }
 
   if (checking) {
@@ -3118,7 +3459,11 @@ function RootPortalSwitch() {
   }
 
   if (session.accountType === 'admin') {
-    return <AdminApp initialAdmin={session.admin} onGlobalLogout={handleGlobalLogout} />;
+    return (
+      <Suspense fallback={<div className="auth-shell"><div className="auth-card" style={{ textAlign: 'center', padding: 36 }}><Logo /><p className="muted" style={{ marginTop: 14 }}>Loading Admin Portal...</p></div></div>}>
+        <AdminApp initialAdmin={session.admin} onGlobalLogout={handleGlobalLogout} />
+      </Suspense>
+    );
   }
 
   return (

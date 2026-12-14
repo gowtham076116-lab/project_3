@@ -27,6 +27,13 @@ import {
 
 const SHEETS_SYNC_PATH_RE = /^\/api\/admin\/(products|orders|inventory|customers|auth\/)/i;
 const ADMIN_BI_PATH_RE = /^\/(dashboard|bi|analytics\/full|reports\/|search)/i;
+const ADMIN_GET_CACHE = new Map();
+const ADMIN_INFLIGHT_GET = new Map();
+const ADMIN_CACHE_TTL_MS = 20_000;
+
+export function clearAdminReadCache() {
+  ADMIN_GET_CACHE.clear();
+}
 
 export async function fetchSupabaseCustomers() {
   if (!isSupabaseConfigured() || !supabase) {
@@ -107,6 +114,7 @@ export async function adminFetch(path, options = {}) {
     }
 
     if (cleanPath === '/api/admin/auth/logout' && method === 'POST') {
+      ADMIN_GET_CACHE.clear();
       await supabase.auth.signOut();
       return { ok: true };
     }
@@ -187,78 +195,105 @@ export async function adminFetch(path, options = {}) {
       }
     }
 
-    const data = await invokeEdgeFunction(`${targetFn}${subRoute}`, {
-      method,
-      token: token || undefined,
-      body: method === 'GET' || method === 'HEAD' ? undefined : bodyObj,
-    });
+    const isCacheableGet = method === 'GET' && !subRoute.startsWith('/search');
+    const cacheKey = isCacheableGet ? `${targetFn}${subRoute}` : '';
 
-    if (method === 'GET' && subRoute.startsWith('/orders') && Array.isArray(data?.orders)) {
-      data.orders = data.orders.map((o) => ({
-        ...o,
-        items: Array.isArray(o.items) ? o.items : Array.isArray(o.order_items) ? o.order_items : [],
-        delivery: o.delivery || o.delivery_address || {},
-      }));
+    if (isCacheableGet) {
+      const hit = ADMIN_GET_CACHE.get(cacheKey);
+      if (hit && Date.now() - hit.ts < ADMIN_CACHE_TTL_MS) {
+        return hit.data;
+      }
+      if (ADMIN_INFLIGHT_GET.has(cacheKey)) {
+        return ADMIN_INFLIGHT_GET.get(cacheKey);
+      }
+    } else if (method !== 'GET' && method !== 'HEAD') {
+      ADMIN_GET_CACHE.clear();
     }
 
-    if (method === 'GET' && subRoute.startsWith('/products') && Array.isArray(data?.products)) {
-      data.products = data.products.map((p) => ({
-        ...p,
-        price: Number(p.price ?? p.base_price ?? 0),
-        image: p.image || p.primary_image_url || '/products/garam masala.png',
-        wholesalePrice: Number(p.wholesalePrice ?? p.wholesale_price ?? 480),
-        moqKg: Number(p.moqKg ?? p.moq_kg ?? 5),
-        stockQty: Number(p.stockQty ?? p.stock_qty ?? 0),
-        minStockLevel: Number(p.minStockLevel ?? p.min_stock_level ?? 10),
-        packSizes: Array.isArray(p.packSizes) ? p.packSizes : Array.isArray(p.pack_sizes) ? p.pack_sizes : ['100 g', '250 g'],
-        sourceType: p.sourceType || p.source_type || 'admin',
-        creatorName: p.creatorName || p.creator_name || '',
-        seoTitle: p.seoTitle || p.seo_title || '',
-        seoDescription: p.seoDescription || p.seo_description || '',
-      }));
-    }
-
-    if (method === 'GET' && subRoute.startsWith('/creators/overview') && Array.isArray(data?.creators)) {
-      const subs = data.submissions || [];
-      const comms = data.commissions || [];
-      const evts = data.events || [];
-      data.creatorDirectory = data.creators.map((c) => {
-        const cSubs = subs.filter((s) => s.creator_id === c.id);
-        const cComms = comms.filter((cm) => cm.creator_id === c.id);
-        const cEvts = evts.filter((ev) => ev.creator_id === c.id);
-        return {
-          ...c,
-          avatar: c.avatar_url || '/products/image-10.jpg',
-          verifiedEmail: Boolean(c.verified_email),
-          accountStatus: c.account_status || 'active',
-          approvalStatus: c.approval_status || 'approved',
-          invitationStatus: c.invitation_status || 'accepted',
-          createdAt: c.created_at,
-          publishedCount: cSubs.filter((s) => ['Published', 'Approved'].includes(s.status)).length,
-          pendingCount: cSubs.filter((s) => ['Submitted', 'Under Review'].includes(s.status)).length,
-          totalSales: cComms.reduce((s, cm) => s + Number(cm.gross_amount || 0), 0),
-          views: cEvts.filter((e) => e.event_type === 'view').length,
-        };
+    const execFetch = async () => {
+      const data = await invokeEdgeFunction(`${targetFn}${subRoute}`, {
+        method,
+        token: token || undefined,
+        body: method === 'GET' || method === 'HEAD' ? undefined : bodyObj,
       });
-    }
 
-    if (method === 'GET' && subRoute.startsWith('/creators/submissions') && Array.isArray(data?.submissions)) {
-      data.submissions = data.submissions.map((s) => ({
-        ...s,
-        creatorName: s.creatorName || s.creator_name || '',
-        suggestedPrice: Number(s.suggestedPrice ?? s.suggested_price ?? 0),
-        adminFeedback: s.adminFeedback || s.admin_feedback || '',
-        rejectionReason: s.rejectionReason || s.rejection_reason || '',
-        recipeSuggestions: s.recipeSuggestions || s.recipe_suggestions || [],
-        creatorNotes: s.creatorNotes || s.creator_notes || '',
-        videoUrl: s.videoUrl || s.video_url || '',
-      }));
-    }
+      if (method === 'GET' && subRoute.startsWith('/orders') && Array.isArray(data?.orders)) {
+        data.orders = data.orders.map((o) => ({
+          ...o,
+          items: Array.isArray(o.items) ? o.items : Array.isArray(o.order_items) ? o.order_items : [],
+          delivery: o.delivery || o.delivery_address || {},
+        }));
+      }
 
-    if (method !== 'GET' && method !== 'HEAD' && SHEETS_SYNC_PATH_RE.test(cleanPath)) {
-      triggerSheetsSync(`admin_${method.toLowerCase()}`);
+      if (method === 'GET' && subRoute.startsWith('/products') && Array.isArray(data?.products)) {
+        data.products = data.products.map((p) => ({
+          ...p,
+          price: Number(p.price ?? p.base_price ?? 0),
+          image: p.image || p.primary_image_url || '/products/garam masala.png',
+          wholesalePrice: Number(p.wholesalePrice ?? p.wholesale_price ?? 480),
+          moqKg: Number(p.moqKg ?? p.moq_kg ?? 5),
+          stockQty: Number(p.stockQty ?? p.stock_qty ?? 0),
+          minStockLevel: Number(p.minStockLevel ?? p.min_stock_level ?? 10),
+          packSizes: Array.isArray(p.packSizes) ? p.packSizes : Array.isArray(p.pack_sizes) ? p.pack_sizes : ['100 g', '250 g'],
+          sourceType: p.sourceType || p.source_type || 'admin',
+          creatorName: p.creatorName || p.creator_name || '',
+          seoTitle: p.seoTitle || p.seo_title || '',
+          seoDescription: p.seoDescription || p.seo_description || '',
+        }));
+      }
+
+      if (method === 'GET' && subRoute.startsWith('/creators/overview') && Array.isArray(data?.creators)) {
+        const subs = data.submissions || [];
+        const comms = data.commissions || [];
+        const evts = data.events || [];
+        data.creatorDirectory = data.creators.map((c) => {
+          const cSubs = subs.filter((s) => s.creator_id === c.id);
+          const cComms = comms.filter((cm) => cm.creator_id === c.id);
+          const cEvts = evts.filter((ev) => ev.creator_id === c.id);
+          return {
+            ...c,
+            avatar: c.avatar_url || '/products/image-10.jpg',
+            verifiedEmail: Boolean(c.verified_email),
+            accountStatus: c.account_status || 'active',
+            approvalStatus: c.approval_status || 'approved',
+            invitationStatus: c.invitation_status || 'accepted',
+            createdAt: c.created_at,
+            publishedCount: cSubs.filter((s) => ['Published', 'Approved'].includes(s.status)).length,
+            pendingCount: cSubs.filter((s) => ['Submitted', 'Under Review'].includes(s.status)).length,
+            totalSales: cComms.reduce((s, cm) => s + Number(cm.gross_amount || 0), 0),
+            views: cEvts.filter((e) => e.event_type === 'view').length,
+          };
+        });
+      }
+
+      if (method === 'GET' && subRoute.startsWith('/creators/submissions') && Array.isArray(data?.submissions)) {
+        data.submissions = data.submissions.map((s) => ({
+          ...s,
+          creatorName: s.creatorName || s.creator_name || '',
+          suggestedPrice: Number(s.suggestedPrice ?? s.suggested_price ?? 0),
+          adminFeedback: s.adminFeedback || s.admin_feedback || '',
+          rejectionReason: s.rejectionReason || s.rejection_reason || '',
+          recipeSuggestions: s.recipeSuggestions || s.recipe_suggestions || [],
+          creatorNotes: s.creatorNotes || s.creator_notes || '',
+          videoUrl: s.videoUrl || s.video_url || '',
+        }));
+      }
+
+      if (isCacheableGet) {
+        ADMIN_GET_CACHE.set(cacheKey, { ts: Date.now(), data });
+      }
+      if (method !== 'GET' && method !== 'HEAD' && SHEETS_SYNC_PATH_RE.test(cleanPath)) {
+        triggerSheetsSync(`admin_${method.toLowerCase()}`);
+      }
+      return data;
+    };
+
+    if (isCacheableGet) {
+      const p = execFetch().finally(() => ADMIN_INFLIGHT_GET.delete(cacheKey));
+      ADMIN_INFLIGHT_GET.set(cacheKey, p);
+      return p;
     }
-    return data;
+    return execFetch();
   }
 
   const res = await fetch(path, {

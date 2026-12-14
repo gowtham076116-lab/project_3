@@ -531,8 +531,8 @@ export function AdminSupport({ setToast }) {
               </div>
               {(active.replies || []).map((r, i) => (
                 <div key={i} style={{ background: '#FFFFFF', border: '1px solid #E9E0D5', padding: 10, borderRadius: 10, fontSize: 12.5, marginBottom: 8 }}>
-                  <b>{r.author}</b> <span style={{ fontSize: 11, color: '#8C7D70' }}>{r.at?.slice(0, 16).replace('T', ' ')}</span>
-                  <p style={{ margin: '4px 0 0' }}>{r.text}</p>
+                  <b>{r.author || r.sender || 'Blendsy Support'}</b> <span style={{ fontSize: 11, color: '#8C7D70' }}>{r.at?.slice(0, 16).replace('T', ' ')}</span>
+                  <p style={{ margin: '4px 0 0' }}>{r.text || r.message}</p>
                 </div>
               ))}
               <textarea

@@ -273,6 +273,72 @@ Deno.serve(async (req: Request) => {
           actor_email: ctx.email,
         });
       }
+
+      // Send live customer notification on every Admin order status / payment update
+      if (order?.user_id && (body.fulfilment_status || body.payment_status)) {
+        const st = String(body.fulfilment_status || order.fulfilment_status || '');
+        const courierTxt = String(order.courier || body.courier || '').trim();
+        const awbTxt = String(order.awb_number || body.awb_number || '').trim();
+        const etaTxt = String(order.estimated_delivery || body.estimated_delivery || '').trim();
+        const trackingSuffix = [
+          courierTxt ? `Courier: ${courierTxt}` : '',
+          awbTxt ? `Tracking ID: ${awbTxt}` : '',
+          etaTxt ? `Est. delivery: ${etaTxt}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ');
+
+        let notifTitle = `Order #${orderId} Updated`;
+        let notifDesc = `Your order status is now ${st}.`;
+        if (body.fulfilment_status) {
+          switch (st) {
+            case 'Order Processing':
+              notifTitle = `Order #${orderId} Processing`;
+              notifDesc = 'Our spice masters are freshly grinding and preparing your Blendsy order.';
+              break;
+            case 'Packed':
+              notifTitle = `Order #${orderId} Packed`;
+              notifDesc = 'Your Blendsy spice order is aroma-sealed, packed, and ready for courier handover.';
+              break;
+            case 'Shipped':
+              notifTitle = `Order #${orderId} Shipped`;
+              notifDesc = trackingSuffix
+                ? `Your order has been shipped! ${trackingSuffix}.`
+                : 'Your order has been shipped and is on its way to you.';
+              break;
+            case 'Out for Delivery':
+              notifTitle = `Order #${orderId} Out for Delivery`;
+              notifDesc = trackingSuffix
+                ? `Your order is out for delivery today. ${trackingSuffix}.`
+                : 'Your Blendsy order is out for delivery today.';
+              break;
+            case 'Delivered':
+              notifTitle = `Order #${orderId} Delivered`;
+              notifDesc = 'Your Blendsy spice order has been delivered. Enjoy cooking!';
+              break;
+            case 'Cancelled':
+              notifTitle = `Order #${orderId} Cancelled`;
+              notifDesc = String(body.note || body.internal_notes || 'Your order has been cancelled by Blendsy Operations.');
+              break;
+            default:
+              notifTitle = `Order #${orderId} — ${st}`;
+              notifDesc = trackingSuffix ? `Status updated to ${st}. ${trackingSuffix}.` : `Status updated to ${st}.`;
+          }
+        } else if (body.payment_status) {
+          notifTitle = `Payment Update — Order #${orderId}`;
+          notifDesc = `Payment status updated to ${String(body.payment_status)}.`;
+        }
+
+        await service.from('user_notifications').insert({
+          user_id: order.user_id,
+          title: notifTitle.slice(0, 160),
+          description: notifDesc.slice(0, 500),
+          type: 'order',
+          destination: 'My Orders',
+          is_read: false,
+        });
+      }
+
       await recordAuditLog(service, { userId: ctx.userId, email: ctx.email }, 'order.update', 'order', orderId, updates, req);
       return jsonOk(req, { order });
     }
@@ -642,7 +708,7 @@ Deno.serve(async (req: Request) => {
       const { data: cur } = await service.from('support_tickets').select('replies').eq('id', decodeURIComponent(supPatch[1])).single();
       const replies = Array.isArray(cur?.replies) ? [...cur.replies] : [];
       const replyMsg = String(body.reply ?? body.replyText ?? '').trim();
-      if (replyMsg) replies.push({ sender: ctx.email, message: replyMsg, at: new Date().toISOString() });
+      if (replyMsg) replies.push({ sender: ctx.email, author: ctx.email, message: replyMsg, text: replyMsg, at: new Date().toISOString() });
       const internalNotes = body.internal_notes ?? body.internalNotes;
       const { data, error } = await service.from('support_tickets').update({
         ...(body.status ? { status: body.status } : {}),
@@ -652,6 +718,39 @@ Deno.serve(async (req: Request) => {
         updated_at: new Date().toISOString(),
       }).eq('id', decodeURIComponent(supPatch[1])).select('*').single();
       if (error) return jsonErr(req, 400, error.message);
+
+      // Notify the customer immediately in public.user_notifications when Admin replies or updates status
+      if (replyMsg || body.status) {
+        let recipientUserId = data?.user_id || null;
+        if (!recipientUserId && data?.email) {
+          const { data: prof } = await service
+            .from('profiles')
+            .select('id')
+            .ilike('email', String(data.email).trim())
+            .maybeSingle();
+          recipientUserId = prof?.id || null;
+        }
+        if (recipientUserId) {
+          const ticketLabel = String(data?.subject || data?.id || 'Support Request').slice(0, 100);
+          const statusLabel = String(body.status || data?.status || '').trim();
+          const notifTitle = replyMsg
+            ? `Support Reply — ${ticketLabel}`
+            : `Support Ticket #${data.id} ${statusLabel || 'Updated'}`;
+          const notifDesc = replyMsg
+            ? `Blendsy Support replied: "${replyMsg}"${statusLabel ? ` (Status: ${statusLabel})` : ''}`
+            : `Your support ticket "${ticketLabel}" status was updated to ${statusLabel || 'Updated'}.`;
+          const dest = String(data?.source || '').toUpperCase() === 'B2B' ? 'Business Support Centre' : 'Help & support';
+          await service.from('user_notifications').insert({
+            user_id: recipientUserId,
+            title: notifTitle.slice(0, 160),
+            description: notifDesc.slice(0, 500),
+            type: 'support',
+            destination: dest,
+            is_read: false,
+          });
+        }
+      }
+
       return jsonOk(req, { ticket: data });
     }
 
@@ -833,17 +932,27 @@ Deno.serve(async (req: Request) => {
         comment: String(rawAdminFeedback || rawRejectionReason || `Status updated to ${nextStatus}`),
       });
 
-      if (sub.creator_user_id) {
+      let recipientCreatorUid = sub.creator_user_id || null;
+      if (!recipientCreatorUid && sub.creator_id) {
+        const { data: crOwner } = await service
+          .from('creators')
+          .select('user_id')
+          .eq('id', sub.creator_id)
+          .maybeSingle();
+        recipientCreatorUid = crOwner?.user_id || null;
+      }
+      if (recipientCreatorUid) {
         try {
           await service.from('user_notifications').insert({
-            user_id: sub.creator_user_id,
-            title: `Product ${nextStatus}`,
+            user_id: recipientCreatorUid,
+            title: `Product ${nextStatus} — ${sub.name}`.slice(0, 160),
             description:
               nextStatus === 'Published' || nextStatus === 'Approved'
                 ? `Your product "${sub.name}" has been ${nextStatus.toLowerCase()} by Admin!`
-                : `Admin updated "${sub.name}" to ${nextStatus}.`,
+                : `Admin updated "${sub.name}" to ${nextStatus}.${rawAdminFeedback || rawRejectionReason ? ` Note: ${rawAdminFeedback || rawRejectionReason}` : ''}`,
             type: 'creator_submission',
-            destination: '/creator',
+            destination: 'Product Submissions',
+            is_read: false,
           });
         } catch {
           // Non-blocking notification

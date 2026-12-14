@@ -224,7 +224,7 @@ Deno.serve(async (req: Request) => {
           .select('*')
           .eq('user_id', ctx.userId)
           .order('created_at', { ascending: false })
-          .limit(30),
+          .limit(50),
         service
           .from('creator_messages')
           .select('*')
@@ -538,6 +538,17 @@ Deno.serve(async (req: Request) => {
         comment: status === 'Submitted' ? 'Submitted for review' : 'Saved as draft',
       });
 
+      if (status === 'Submitted') {
+        await service.from('user_notifications').insert({
+          user_id: ctx.userId,
+          title: `Product Submitted — ${payload.name}`.slice(0, 160),
+          description: `Your spice blend "${payload.name}" was sent to Blendsy Admin for review and approval.`.slice(0, 500),
+          type: 'creator_submission',
+          destination: 'Product Submissions',
+          is_read: false,
+        });
+      }
+
       return jsonOk(req, { submission: sub }, 201);
     }
 
@@ -592,6 +603,16 @@ Deno.serve(async (req: Request) => {
           actor_email: ctx.email,
           comment: nextStatus === 'Submitted' ? 'Submitted to Admin for approval' : 'Updated draft',
         });
+        if (nextStatus === 'Submitted') {
+          await service.from('user_notifications').insert({
+            user_id: ctx.userId,
+            title: `Product Submitted — ${updated.name}`.slice(0, 160),
+            description: `Your spice blend "${updated.name}" was sent to Blendsy Admin for review and approval.`.slice(0, 500),
+            type: 'creator_submission',
+            destination: 'Product Submissions',
+            is_read: false,
+          });
+        }
       }
 
       return jsonOk(req, { submission: updated });
@@ -611,6 +632,14 @@ Deno.serve(async (req: Request) => {
         .select('*')
         .single();
       if (error) return jsonErr(req, 400, error.message);
+      await service.from('user_notifications').insert({
+        user_id: ctx.userId,
+        title: `Collection Created — ${data.title}`.slice(0, 160),
+        description: `Your curated Creator Collection "${data.title}" is now saved in your Creator Studio.`.slice(0, 500),
+        type: 'creator',
+        destination: 'Creator Collections',
+        is_read: false,
+      });
       return jsonOk(req, { collection: data }, 201);
     }
 
@@ -641,6 +670,14 @@ Deno.serve(async (req: Request) => {
         .select('*')
         .single();
       if (error) return jsonErr(req, 400, error.message);
+      await service.from('user_notifications').insert({
+        user_id: ctx.userId,
+        title: `Campaign Live — ${data.title}`.slice(0, 160),
+        description: `${data.campaign_type}${discountCode ? ` · Promo code: ${discountCode}` : ''} is now active in Creator Campaigns.`.slice(0, 500),
+        type: 'offer',
+        destination: 'Creator Campaigns',
+        is_read: false,
+      });
       return jsonOk(req, { campaign: data }, 201);
     }
 

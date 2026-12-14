@@ -135,9 +135,13 @@ async function lookupActiveCreatorForAccount(uid, email) {
   return byUid || byEmail || null;
 }
 
+let inflightHydrationKey = '';
+let inflightHydrationPromise = null;
+
 /**
- * Hydrates the authoritative session & role context from Supabase Auth + auth-hooks/session
- * (with direct Supabase `public.profiles` + `public.user_roles` + `public.creators` email/user_id lookup).
+ * Hydrates the authoritative session & role context using a fast single parallel
+ * RLS query (profiles + user_roles + creators), falling back to auth-hooks/session
+ * only when granular staff role permissions are needed.
  */
 export async function hydrateSupabaseSession(explicitSession = null) {
   if (!supabase) return { authenticated: false };
@@ -153,113 +157,95 @@ export async function hydrateSupabaseSession(explicitSession = null) {
 
   const uid = session.user.id;
   const email = String(session.user.email || '').trim().toLowerCase();
-
-  try {
-    const data = await invokeEdgeFunction('auth-hooks/session', {
-      method: 'GET',
-      token: session.access_token,
-    });
-    if (data?.authenticated && data?.user) {
-      let hydratedUser = { ...data.user };
-      let accountType = data.accountType || 'customer';
-      let redirectTo = data.redirectTo || '/';
-
-      // Authoritatively verify against public.creators by user_id OR email
-      const creatorRow = await lookupActiveCreatorForAccount(uid, email);
-      if (creatorRow) {
-        hydratedUser = {
-          ...hydratedUser,
-          isVerifiedCreator: true,
-          creatorId: creatorRow.id,
-          creatorProfile: mapCreatorRow(creatorRow),
-          roles: Array.from(new Set([...(hydratedUser.roles || ['customer']), 'creator'])),
-        };
-        if (accountType !== 'admin') {
-          accountType = 'creator';
-          redirectTo = '/creator';
-        }
-      } else if (!hydratedUser.creatorProfile) {
-        // Strictly enforce: no approved/active row in public.creators for this email => not a creator
-        hydratedUser = {
-          ...hydratedUser,
-          isVerifiedCreator: false,
-          creatorId: null,
-          creatorProfile: null,
-          roles: (hydratedUser.roles || ['customer']).filter((r) => r !== 'creator'),
-        };
-        if (accountType === 'creator') {
-          accountType = hydratedUser.roles.includes('b2b') ? 'b2b' : 'customer';
-          redirectTo = '/';
-        }
-      }
-
-      return {
-        authenticated: true,
-        accountType,
-        redirectTo,
-        user: hydratedUser,
-        admin: accountType === 'admin' ? hydratedUser : null,
-      };
-    }
-  } catch {
-    // Fall back to direct RLS-protected Supabase profile, role & creator lookup
+  const dedupKey = `${uid}:${session.access_token.slice(-16)}`;
+  if (inflightHydrationPromise && inflightHydrationKey === dedupKey) {
+    return inflightHydrationPromise;
   }
 
-  const [{ data: profile }, { data: roleRows }, creatorRow] = await Promise.all([
-    supabase.from('profiles').select('*').eq('id', uid).maybeSingle(),
-    supabase.from('user_roles').select('role').eq('user_id', uid),
-    lookupActiveCreatorForAccount(uid, email),
-  ]);
+  const run = (async () => {
+    const [{ data: profile }, { data: roleRows }, creatorRow] = await Promise.all([
+      supabase.from('profiles').select('*').eq('id', uid).maybeSingle(),
+      supabase.from('user_roles').select('role').eq('user_id', uid),
+      lookupActiveCreatorForAccount(uid, email),
+    ]);
 
-  const baseRoles = (roleRows || []).map((r) => r.role).filter((r) => r !== 'creator');
-  const isCreator = Boolean(creatorRow);
-  const roles = isCreator ? Array.from(new Set([...baseRoles, 'creator'])) : baseRoles;
-  const isSuperAdmin = roles.includes('super_admin') || roles.includes('admin') || email === 'connect.blendsy@gmail.com';
-  const isStaff = Boolean(profile?.is_staff) || roles.includes('staff') || isSuperAdmin;
-  const isB2B = roles.includes('b2b');
+    const baseRoles = (roleRows || []).map((r) => r.role).filter((r) => r !== 'creator');
+    const isCreator = Boolean(creatorRow);
+    const roles = isCreator ? Array.from(new Set([...baseRoles, 'creator'])) : baseRoles;
+    const isSuperAdmin = roles.includes('super_admin') || roles.includes('admin') || email === 'connect.blendsy@gmail.com';
+    const isStaff = (Boolean(profile?.is_staff) || roles.includes('staff')) && !isSuperAdmin;
+    const isB2B = roles.includes('b2b');
 
-  const accountType = isSuperAdmin || isStaff ? 'admin' : isCreator ? 'creator' : isB2B ? 'b2b' : 'customer';
-  const redirectTo =
-    accountType === 'admin'
-      ? isStaff && !isSuperAdmin
-        ? '/admin/staff-dashboard'
-        : '/admin/dashboard'
-      : accountType === 'creator'
-        ? '/creator'
-        : '/';
+    let permissions = {};
+    if (isStaff) {
+      try {
+        const edgeData = await invokeEdgeFunction('auth-hooks/session', {
+          method: 'GET',
+          token: session.access_token,
+        });
+        if (edgeData?.user?.permissions) {
+          permissions = edgeData.user.permissions;
+        }
+      } catch {
+        // Fallback cleanly to custom_permissions on profile
+        permissions = profile?.custom_permissions || {};
+      }
+    }
 
-  const userObj = {
-    id: uid,
-    email,
-    name:
-      profile?.name ||
-      session.user.user_metadata?.full_name ||
-      session.user.user_metadata?.name ||
-      email.split('@')[0] ||
-      'Blendsy Customer',
-    phone: profile?.phone || session.user.user_metadata?.phone || '',
-    address: profile?.address || '',
-    city: profile?.city || '',
-    pin: profile?.pin || '',
-    heatPreference: profile?.heat_preference || 'Medium',
-    avatar: profile?.avatar_url || '',
-    roles: roles.length ? roles : ['customer'],
-    isSuperAdmin,
-    isStaff: Boolean(profile?.is_staff) && !isSuperAdmin,
-    role: isSuperAdmin ? 'super_admin' : roles[0] || 'customer',
-    permissions: {},
-    isVerifiedCreator: isCreator,
-    creatorId: creatorRow?.id || null,
-    creatorProfile: isCreator ? mapCreatorRow(creatorRow) : null,
-  };
+    const accountType = isSuperAdmin || isStaff ? 'admin' : isCreator ? 'creator' : isB2B ? 'b2b' : 'customer';
+    const redirectTo =
+      accountType === 'admin'
+        ? isStaff
+          ? '/admin/staff-dashboard'
+          : '/admin/dashboard'
+        : accountType === 'creator'
+          ? '/creator'
+          : '/';
 
-  return {
-    authenticated: true,
-    accountType,
-    redirectTo,
-    user: userObj,
-    admin: accountType === 'admin' ? userObj : null,
-  };
+    const userObj = {
+      id: uid,
+      email,
+      name:
+        profile?.name ||
+        session.user.user_metadata?.full_name ||
+        session.user.user_metadata?.name ||
+        email.split('@')[0] ||
+        'Blendsy Customer',
+      phone: profile?.phone || session.user.user_metadata?.phone || '',
+      address: profile?.address || '',
+      city: profile?.city || '',
+      pin: profile?.pin || '',
+      heatPreference: profile?.heat_preference || 'Medium',
+      avatar: profile?.avatar_url || '',
+      roles: roles.length ? roles : ['customer'],
+      isSuperAdmin,
+      isStaff,
+      role: isSuperAdmin ? 'super_admin' : isStaff ? 'staff' : roles[0] || 'customer',
+      permissions,
+      isVerifiedCreator: isCreator,
+      creatorId: creatorRow?.id || null,
+      creatorProfile: isCreator ? mapCreatorRow(creatorRow) : null,
+    };
+
+    return {
+      authenticated: true,
+      accountType,
+      redirectTo,
+      user: userObj,
+      admin: accountType === 'admin' ? userObj : null,
+    };
+  })();
+
+  inflightHydrationKey = dedupKey;
+  inflightHydrationPromise = run;
+  try {
+    return await run;
+  } finally {
+    if (inflightHydrationPromise === run) {
+      inflightHydrationPromise = null;
+      inflightHydrationKey = '';
+    }
+  }
 }
 
 /**

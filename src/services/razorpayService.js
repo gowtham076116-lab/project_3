@@ -42,6 +42,7 @@ export async function launchLiveRazorpayCheckout({
   amountPaise,
   currency = 'INR',
   keyId,
+  preferredMethod,
   customer = {},
   onVerified,
   onCancelled,
@@ -53,6 +54,9 @@ export async function launchLiveRazorpayCheckout({
   }
 
   const RazorpayCtor = await loadRazorpaySdk();
+  const methodKey = ['upi', 'card', 'netbanking', 'wallet'].includes(String(preferredMethod || '').toLowerCase())
+    ? String(preferredMethod).toLowerCase()
+    : '';
 
   return new Promise((resolve) => {
     let settled = false;
@@ -67,7 +71,24 @@ export async function launchLiveRazorpayCheckout({
         name: customer.name || '',
         email: customer.email || '',
         contact: customer.phone || '',
+        ...(methodKey ? { method: methodKey } : {}),
       },
+      ...(methodKey
+        ? {
+            config: {
+              display: {
+                blocks: {
+                  preferred: {
+                    name: `Pay via ${methodKey.toUpperCase()}`,
+                    instruments: [{ method: methodKey }],
+                  },
+                },
+                sequence: ['block.preferred'],
+                preferences: { show_default_blocks: true },
+              },
+            },
+          }
+        : {}),
       theme: { color: '#9E2B25' },
       handler: async (response) => {
         if (settled) return;
@@ -112,6 +133,88 @@ export async function launchLiveRazorpayCheckout({
       if (settled) return;
       settled = true;
       const err = new Error(failure?.error?.description || 'Payment failed in Razorpay.');
+      onError?.(err);
+      resolve({ failed: true, error: err });
+    });
+
+    rzp.open();
+  });
+}
+
+/**
+ * Opens live Razorpay Checkout for a My Pantry subscription and verifies payment server-side.
+ */
+export async function launchSubscriptionRazorpayCheckout({
+  subscriptionId,
+  razorpayOrderId,
+  amountPaise,
+  currency = 'INR',
+  keyId,
+  productName = 'Blendsy Subscription',
+  planName = 'Recurring Plan',
+  customer = {},
+  onVerified,
+  onCancelled,
+  onError,
+}) {
+  const activeKey = String(keyId || import.meta.env.VITE_RAZORPAY_KEY_ID || '').trim();
+  if (!activeKey || !razorpayOrderId || !subscriptionId) {
+    return { skipped: true };
+  }
+
+  const RazorpayCtor = await loadRazorpaySdk();
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const rzp = new RazorpayCtor({
+      key: activeKey,
+      amount: Number(amountPaise || 0),
+      currency,
+      name: 'Blendsy',
+      description: `${productName} · ${planName}`,
+      order_id: razorpayOrderId,
+      prefill: {
+        name: customer.name || '',
+        email: customer.email || '',
+        contact: customer.phone || '',
+      },
+      theme: { color: '#9E2B25' },
+      handler: async (response) => {
+        if (settled) return;
+        settled = true;
+        try {
+          const verification = await invokeEdgeFunction(
+            `checkout-order/subscriptions/${encodeURIComponent(subscriptionId)}/verify-payment`,
+            {
+              method: 'POST',
+              body: {
+                razorpay_order_id: response.razorpay_order_id,
+                razorpay_payment_id: response.razorpay_payment_id,
+                razorpay_signature: response.razorpay_signature,
+              },
+            }
+          );
+          onVerified?.(verification);
+          resolve({ verified: true, verification });
+        } catch (err) {
+          onError?.(err);
+          resolve({ verified: false, error: err });
+        }
+      },
+      modal: {
+        ondismiss: () => {
+          if (settled) return;
+          settled = true;
+          onCancelled?.();
+          resolve({ cancelled: true });
+        },
+      },
+    });
+
+    rzp.on('payment.failed', (failure) => {
+      if (settled) return;
+      settled = true;
+      const err = new Error(failure?.error?.description || 'Subscription payment failed in Razorpay.');
       onError?.(err);
       resolve({ failed: true, error: err });
     });

@@ -373,6 +373,16 @@ Deno.serve(async (req: Request) => {
         .select('*')
         .single();
       if (error) return jsonErr(req, 400, error.message);
+      if (ctx.userId) {
+        await service.from('user_notifications').insert({
+          user_id: ctx.userId,
+          title: `Support Ticket #${created.id} Received`.slice(0, 160),
+          description: `We received your support request ("${subject}"). Our Blendsy Support team will reply shortly.`.slice(0, 500),
+          type: 'support',
+          destination: ticketSource === 'B2B' ? 'Business Support Centre' : 'Help & support',
+          is_read: false,
+        });
+      }
       return jsonOk(req, { ticket: created }, 201);
     }
 

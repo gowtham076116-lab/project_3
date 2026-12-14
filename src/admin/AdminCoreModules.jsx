@@ -573,7 +573,16 @@ export function AdminOrders({ shippingFocus = false, setToast, focusOrderId = nu
               <button type="button" className="admin-btn sm" onClick={() => setSelected(null)}><X size={15} /></button>
             </div>
             <p style={{ fontSize: 13, margin: '0 0 12px', color: '#5a4a41' }}>
-              <b>{selected.customer_name}</b> · {selected.customer_phone} · {selected.delivery?.address}, {selected.delivery?.city} {selected.delivery?.pin}
+              <b>{selected.customer_name}</b> · {selected.customer_phone} ·{' '}
+              {selected.delivery?.formatted_address ||
+                [
+                  selected.delivery?.address || selected.delivery?.line1,
+                  selected.delivery?.city,
+                  selected.delivery?.state,
+                  selected.delivery?.pin || selected.delivery?.pincode,
+                ]
+                  .filter(Boolean)
+                  .join(', ')}
             </p>
             <div style={{ background: '#f6f2eb', borderRadius: 8, padding: 10, marginBottom: 14, fontSize: 12.5 }}>
               {(selected.items || []).map((it) => (
@@ -598,7 +607,7 @@ export function AdminOrders({ shippingFocus = false, setToast, focusOrderId = nu
               <div className="admin-field">
                 <label>Payment Status</label>
                 <select value={form.paymentStatus} onChange={(e) => setForm({ ...form, paymentStatus: e.target.value })}>
-                  {['Pending', 'Pending Verification', 'Successful', 'Failed', 'COD', 'Refunded'].map((s) => <option key={s} value={s}>{s}</option>)}
+                  {['Pending', 'pending_razorpay', 'Pending Verification', 'Successful', 'Paid', 'Failed', 'COD', 'COD_Pending', 'Refunded'].map((s) => <option key={s} value={s}>{s}</option>)}
                 </select>
               </div>
               <div className="admin-field"><label>Courier Partner</label><input value={form.courier} onChange={(e) => setForm({ ...form, courier: e.target.value })} placeholder="e.g. Delhivery / Shiprocket" /></div>

@@ -11,9 +11,12 @@ import {
 import { Empty } from './SharedUI';
 
 const TYPE_META = {
-  order: { label: 'Order Update', Icon: PackageCheck, tone: 'notif-tone-order' },
+  order: { label: 'Order & Bill', Icon: PackageCheck, tone: 'notif-tone-order' },
+  subscription: { label: 'Subscription', Icon: PackageCheck, tone: 'notif-tone-order' },
   blend: { label: 'Blend Lab', Icon: FlaskConical, tone: 'notif-tone-blend' },
   offer: { label: 'Offer', Icon: Tag, tone: 'notif-tone-offer' },
+  b2b: { label: 'B2B Update', Icon: Bell, tone: 'notif-tone-general' },
+  support: { label: 'Support', Icon: Bell, tone: 'notif-tone-general' },
   general: { label: 'Blendsy Update', Icon: Leaf, tone: 'notif-tone-general' },
 };
 

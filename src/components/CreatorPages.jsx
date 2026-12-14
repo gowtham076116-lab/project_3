@@ -185,11 +185,12 @@ export function BlendCreatorsPage({
             Small-batch masalas roasted by regional cooks, home roasters and culinary specialists across India.
           </p>
           <div className="creator-hub-hero-actions">
-            <button type="button" className="btn primary" onClick={goRegister}>
-              Become a Creator
-            </button>
-            {isRegisteredCreator && (
-              <button type="button" className="btn light" onClick={goDashboard}>
+            {!isRegisteredCreator ? (
+              <button type="button" className="btn primary" onClick={goRegister}>
+                Become a Creator
+              </button>
+            ) : (
+              <button type="button" className="btn primary" onClick={goDashboard}>
                 Creator Workspace
               </button>
             )}

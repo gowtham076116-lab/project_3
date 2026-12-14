@@ -3,6 +3,7 @@ import {
   Bell,
   Calendar,
   Check,
+  Download,
   Edit3,
   PauseCircle,
   PlayCircle,
@@ -13,9 +14,64 @@ import {
   XCircle,
 } from 'lucide-react';
 import { money } from '../data/catalog';
+import { launchSubscriptionRazorpayCheckout } from '../services/razorpayService';
 import { invokeEdgeFunction, isSupabaseConfigured } from '../services/supabaseClient';
 
 const FREQUENCIES = ['Every 15 days', 'Every 30 days', 'Every 45 days', 'Every 60 days', 'Every 90 days'];
+
+function isGibberishSubText(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return true;
+  if (/(.)\1{3,}/i.test(s)) return true;
+  const alphaTokens = s.split(/[^a-zA-Z]+/).filter(Boolean);
+  if (alphaTokens.length === 0) return true;
+  for (const tok of alphaTokens) {
+    if (tok.length >= 6 && /[bcdfghjklmnpqrstvwxyz]{6,}/i.test(tok)) return true;
+    if (tok.length >= 6 && !/[aeiou]/i.test(tok)) return true;
+    if (tok.length >= 12) {
+      const vowels = (tok.match(/[aeiou]/gi) || []).length;
+      if (vowels / tok.length < 0.18) return true;
+    }
+  }
+  return false;
+}
+
+function validateSubscriptionAddress(addr) {
+  const name = String(addr?.name || '').trim();
+  const phone = String(addr?.phone || '').replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '');
+  const street = String(addr?.address || '').trim();
+  const city = String(addr?.city || '').trim();
+  const pin = String(addr?.pin || '').replace(/\D/g, '');
+  if (!/[a-zA-Z]{2,}/.test(name) || isGibberishSubText(name)) {
+    return { error: 'Enter a valid recipient full name (at least 2 real letters).' };
+  }
+  if (!/^[6-9]\d{9}$/.test(phone)) {
+    return { error: 'Enter a valid 10-digit Indian mobile number starting with 6–9.' };
+  }
+  const words = street.split(/\s+/).filter((w) => /[a-zA-Z0-9]/.test(w));
+  if (street.length < 8 || words.length < 2 || !/[aeiou]/i.test(street) || isGibberishSubText(street)) {
+    return { error: 'Enter a complete delivery address (at least 8 characters and 2 real words).' };
+  }
+  if (!/[a-zA-Z]{2,}/.test(city) || isGibberishSubText(city)) {
+    return { error: 'Enter a valid city name.' };
+  }
+  if (!/^[1-9]\d{5}$/.test(pin)) {
+    return { error: 'Enter a valid 6-digit Indian PIN code.' };
+  }
+  return {
+    cleaned: {
+      ...addr,
+      name,
+      phone,
+      address: street,
+      line1: street,
+      city,
+      pin,
+      pincode: pin,
+      formatted_address: [name, street, city, pin].filter(Boolean).join(', '),
+    },
+  };
+}
 
 function normalizeSubscriptionRow(s) {
   if (!s) return s;
@@ -43,6 +99,7 @@ export function SubscribeProductModal({ product, user, onClose, onCreated, setTo
   const [consent, setConsent] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [completedBill, setCompletedBill] = useState(null);
 
   useEffect(() => {
     let active = true;
@@ -77,12 +134,43 @@ export function SubscribeProductModal({ product, user, onClose, onCreated, setTo
 
   const selectedPlan = plans.find((p) => String(p.id) === String(planId)) || plans[0];
   const unitPrice = Number(product.discountPrice || product.price || 199);
-  const gross = unitPrice * quantity;
+  const gross = Number((unitPrice * quantity).toFixed(2));
   const discountPct = Number(selectedPlan?.discount_percent || 0);
-  const discountAmt = (gross * discountPct) / 100;
-  const subtotal = gross - discountAmt;
-  const gst = subtotal * 0.05;
-  const cycleTotal = subtotal + gst;
+  const discountAmt = Number(((gross * discountPct) / 100).toFixed(2));
+  const subtotal = Number((gross - discountAmt).toFixed(2));
+  const gst = Number((subtotal * 0.05).toFixed(2));
+  const cycleTotal = Number((subtotal + gst).toFixed(2));
+
+  const downloadSubscriptionBill = (bill) => {
+    if (!bill) return;
+    const lines = [
+      'BLENDSY — SUBSCRIPTION PAYMENT BILL',
+      `Bill No: ${bill.billNumber}`,
+      `Subscription ID: ${bill.subscriptionId}`,
+      ...(bill.razorpayPaymentId ? [`Razorpay Payment ID: ${bill.razorpayPaymentId}`] : []),
+      `Date: ${new Date(bill.issuedAt || Date.now()).toLocaleString('en-IN')}`,
+      '----------------------------------------',
+      `Product: ${bill.productName}`,
+      `Plan: ${bill.planName} (${bill.frequency})`,
+      `Quantity: ${bill.quantity} × ₹${Number(bill.unitPrice || 0).toFixed(2)} = ₹${Number(bill.gross || 0).toFixed(2)}`,
+      `Plan Discount (${bill.discountPercent}%): -₹${Number(bill.discountAmount || 0).toFixed(2)}`,
+      `GST (5%): ₹${Number(bill.gstTax || 0).toFixed(2)}`,
+      `Shipping: Free`,
+      `Grand Total: ₹${Number(bill.grandTotal || 0).toFixed(2)}`,
+      '----------------------------------------',
+      `Payment Method: ${bill.paymentMethod || 'Razorpay'} (${bill.paymentStatus || 'Paid'})`,
+      `Next Delivery: ${bill.nextDeliveryDate || ''}`,
+      `Delivery Address: ${bill.deliveryAddress || ''}${bill.phone ? ` · Phone: ${bill.phone}` : ''}`,
+    ].join('\n');
+    const blob = new Blob([lines], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `blendsy-subscription-bill-${bill.billNumber || 'receipt'}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setToast?.('Subscription bill downloaded.');
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -95,8 +183,9 @@ export function SubscribeProductModal({ product, user, onClose, onCreated, setTo
       setError('Please confirm your explicit subscription & billing consent.');
       return;
     }
-    if (!address.address.trim()) {
-      setError('Please enter a delivery address.');
+    const addrCheck = validateSubscriptionAddress(address);
+    if (addrCheck.error) {
+      setError(addrCheck.error);
       return;
     }
     setSubmitting(true);
@@ -107,7 +196,7 @@ export function SubscribeProductModal({ product, user, onClose, onCreated, setTo
         planId: Number(selectedPlan?.id),
         frequency,
         quantity,
-        deliveryAddress: address,
+        deliveryAddress: addrCheck.cleaned,
         consentGiven: true,
       };
       let data;
@@ -126,11 +215,71 @@ export function SubscribeProductModal({ product, user, onClose, onCreated, setTo
         data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || 'Could not create subscription.');
       }
+
+      const fallbackBill = {
+        billNumber: `SUB-${String(data?.subscription?.id || Date.now()).slice(0, 8).toUpperCase()}`,
+        subscriptionId: data?.subscription?.id || '',
+        productName: product.name,
+        planName: selectedPlan?.name || 'Subscription Plan',
+        frequency,
+        quantity,
+        unitPrice,
+        gross,
+        discountPercent: discountPct,
+        discountAmount: discountAmt,
+        subtotal,
+        gstTax: gst,
+        shippingFee: 0,
+        grandTotal: cycleTotal,
+        paymentMethod: 'Razorpay',
+        paymentStatus: data?.requiresOnlinePayment ? 'Pending' : 'pending_razorpay',
+        nextBillingDate: data?.subscription?.next_billing_date || '',
+        nextDeliveryDate: data?.subscription?.next_delivery_date || '',
+        deliveryAddress: addrCheck.cleaned.formatted_address,
+        phone: addrCheck.cleaned.phone,
+        issuedAt: new Date().toISOString(),
+      };
+
+      // Route directly to Razorpay Payment Gateway when live Razorpay order is returned
+      if (data?.requiresOnlinePayment && data?.razorpayOrderId && data?.subscription?.id) {
+        const rzpRes = await launchSubscriptionRazorpayCheckout({
+          subscriptionId: data.subscription.id,
+          razorpayOrderId: data.razorpayOrderId,
+          amountPaise: data.amountPaise,
+          currency: data.currency || 'INR',
+          keyId: data.keyId,
+          productName: product.name,
+          planName: selectedPlan?.name || 'Subscription Plan',
+          customer: {
+            name: addrCheck.cleaned.name,
+            email: user?.email || '',
+            phone: addrCheck.cleaned.phone,
+          },
+          onVerified: (ver) => {
+            const paidBill = ver?.billSummary || { ...(data.billSummary || fallbackBill), paymentStatus: 'Paid' };
+            setCompletedBill(paidBill);
+            setToast?.(`Payment verified! Subscription Bill #${paidBill.billNumber} sent to your notifications.`);
+            onCreated?.(ver || data);
+          },
+          onCancelled: () => {
+            setError('Razorpay payment was cancelled. Click Complete Subscription Checkout to retry payment.');
+          },
+          onError: (payErr) => {
+            setError(payErr?.message || 'Razorpay payment failed. Please retry.');
+          },
+        });
+        if (!rzpRes?.verified && !rzpRes?.skipped) {
+          return;
+        }
+        return;
+      }
+
+      const finalBill = data?.billSummary || fallbackBill;
+      setCompletedBill(finalBill);
       setToast?.(
-        `Subscribed to ${product.name} (${selectedPlan?.name})${data?.orderId ? ` · Order ${data.orderId}` : ''}`
+        `Subscribed to ${product.name} (${selectedPlan?.name}) · Bill #${finalBill.billNumber} sent to notifications.`
       );
       onCreated?.(data);
-      onClose();
     } catch (err) {
       setError(err.message || 'Subscription checkout failed.');
     } finally {
@@ -174,6 +323,71 @@ export function SubscribeProductModal({ product, user, onClose, onCreated, setTo
           </div>
         )}
 
+        {completedBill ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }} data-testid="subscription-bill-summary">
+            <div className="security-banner" style={{ margin: 0 }}>
+              <Check size={18} />
+              <span>
+                <b>Subscription Activated &amp; Bill Generated!</b> A copy of Bill{' '}
+                <b>#{completedBill.billNumber}</b> has been sent to your Notification Bell.
+              </span>
+            </div>
+
+            <div style={{ background: '#faf6f0', border: '1px solid #eadfd1', borderRadius: 10, padding: 16, fontSize: 13 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8, paddingBottom: 8, borderBottom: '1px solid #e2d6c7' }}>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: 15 }}>{completedBill.productName}</div>
+                  <div className="muted tiny">{completedBill.planName} · {completedBill.frequency}</div>
+                </div>
+                <div style={{ textAlign: 'right' }}>
+                  <div style={{ fontWeight: 700 }}>#{completedBill.billNumber}</div>
+                  <div className="muted tiny">{completedBill.paymentMethod} ({completedBill.paymentStatus})</div>
+                </div>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                <span>Base price ({completedBill.quantity} × {money(completedBill.unitPrice)})</span>
+                <span>{money(completedBill.gross)}</span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, color: '#1f6f4a' }}>
+                <span>{completedBill.planName} discount ({completedBill.discountPercent}%)</span>
+                <span>−{money(completedBill.discountAmount)}</span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                <span>GST (5%)</span>
+                <span>{money(completedBill.gstTax)}</span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
+                <span>Subscriber Shipping</span>
+                <span>Free</span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, fontSize: 15, borderTop: '1px solid #e2d6c7', paddingTop: 8 }}>
+                <span>Grand Total</span>
+                <span>{money(completedBill.grandTotal)}</span>
+              </div>
+              {completedBill.razorpayPaymentId && (
+                <div className="muted tiny" style={{ marginTop: 8 }}>
+                  Razorpay Payment ID: <b>{completedBill.razorpayPaymentId}</b>
+                </div>
+              )}
+              <div className="muted tiny" style={{ marginTop: 6 }}>
+                Delivering to: {completedBill.deliveryAddress}
+                {completedBill.phone ? ` · Phone: ${completedBill.phone}` : ''}
+                {completedBill.nextDeliveryDate ? ` · Next delivery: ${completedBill.nextDeliveryDate}` : ''}
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, flexWrap: 'wrap' }}>
+              {String(completedBill.paymentStatus || '').toLowerCase() === 'paid' && (
+                <button type="button" className="btn light" onClick={() => downloadSubscriptionBill(completedBill)}>
+                  <Download size={15} /> Download Invoice
+                </button>
+              )}
+              <button type="button" className="btn primary" onClick={onClose} data-testid="subscription-bill-done">
+                <Check size={15} /> View My Subscriptions
+              </button>
+            </div>
+          </div>
+        ) : (
         <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           {/* Plan selector */}
           <div>
@@ -302,17 +516,18 @@ export function SubscribeProductModal({ product, user, onClose, onCreated, setTo
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
             <button type="button" className="btn light" onClick={onClose}>Cancel</button>
-            <button type="submit" className="btn primary" disabled={submitting}>
-              <Check size={15} /> {submitting ? 'Activating...' : 'Complete Subscription Checkout'}
+            <button type="submit" className="btn primary" disabled={submitting} data-testid="complete-subscription-checkout">
+              <Check size={15} /> {submitting ? 'Opening Razorpay...' : 'Complete Subscription Checkout'}
             </button>
           </div>
         </form>
+        )}
       </div>
     </div>
   );
 }
 
-export function MySubscriptionsPanel({ user, onOpenSubscribePicker, setToast, onRequireAuth }) {
+export function MySubscriptionsPanel({ user, refreshKey = 0, onOpenSubscribePicker, setToast, onRequireAuth }) {
   const [subs, setSubs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [editingSub, setEditingSub] = useState(null);
@@ -342,7 +557,7 @@ export function MySubscriptionsPanel({ user, onOpenSubscribePicker, setToast, on
 
   useEffect(() => {
     load();
-  }, [user]);
+  }, [user, refreshKey]);
 
   const mutateSub = async (id, payload, successMsg) => {
     try {

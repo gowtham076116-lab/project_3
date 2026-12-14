@@ -1956,13 +1956,16 @@ export function B2BOrdersPage({ orders, go, onReorder, setToast }) {
               <button type="button" className="btn light sm" onClick={() => onReorder(o)}>
                 Reorder
               </button>
-              <button
-                type="button"
-                className="text-link"
-                onClick={() => downloadB2bInvoice(o)}
-              >
-                Invoice <Download size={15} />
-              </button>
+              {!o.cancelled &&
+                ['paid', 'successful', 'captured'].includes(String(o.paymentStatus || '').toLowerCase()) && (
+                  <button
+                    type="button"
+                    className="text-link"
+                    onClick={() => downloadB2bInvoice(o)}
+                  >
+                    Invoice <Download size={15} />
+                  </button>
+                )}
             </div>
           </div>
         ))

@@ -34,9 +34,11 @@ export function MyPantryPage({
   user,
   onRequireAuth,
   liveProducts,
+  onRefreshNotifications,
 }) {
   const catalogSource = liveProducts && liveProducts.length > 0 ? liveProducts : purchasableProducts;
   const [pantryView, setPantryView] = useState('pantry'); // 'pantry' | 'subscriptions'
+  const [subsRefreshKey, setSubsRefreshKey] = useState(0);
   const [subscribeTarget, setSubscribeTarget] = useState(null);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState('All');
@@ -213,6 +215,7 @@ export function MyPantryPage({
       {pantryView === 'subscriptions' ? (
         <MySubscriptionsPanel
           user={user}
+          refreshKey={subsRefreshKey}
           setToast={setToast}
           onRequireAuth={onRequireAuth}
           onOpenSubscribePicker={() => {
@@ -457,7 +460,11 @@ export function MyPantryPage({
           product={subscribeTarget}
           user={user}
           onClose={() => setSubscribeTarget(null)}
-          onCreated={() => setPantryView('subscriptions')}
+          onCreated={() => {
+            setPantryView('subscriptions');
+            setSubsRefreshKey((k) => k + 1);
+            onRefreshNotifications?.();
+          }}
           setToast={setToast}
           onRequireAuth={onRequireAuth}
         />

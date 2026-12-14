@@ -19,13 +19,38 @@ export function Logo() {
 }
 
 export function AnimatedIcon({ src, fallback: Fallback, size = 24 }) {
+  const slotRef = useRef(null);
   const vidRef = useRef(null);
+  const [inView, setInView] = useState(false);
   const [failed, setFailed] = useState(false);
   const [ready, setReady] = useState(false);
 
   useEffect(() => {
+    const el = slotRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setInView(true);
+      return undefined;
+    }
+    const obs = new IntersectionObserver(
+      ([entry]) => {
+        const visible = Boolean(entry?.isIntersecting);
+        if (visible) {
+          setInView(true);
+          vidRef.current?.play?.().catch(() => {});
+        } else if (vidRef.current && !vidRef.current.paused) {
+          vidRef.current.pause();
+        }
+      },
+      { rootMargin: '60px' }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [src]);
+
+  useEffect(() => {
     setFailed(false);
     setReady(false);
+    if (!inView) return;
     const v = vidRef.current;
     if (!v) return;
     const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -34,38 +59,41 @@ export function AnimatedIcon({ src, fallback: Fallback, size = 24 }) {
       return;
     }
     v.play?.().catch(() => {});
-  }, [src]);
+  }, [src, inView]);
 
   if (!src || failed) return Fallback ? <Fallback size={Math.min(size, 22)} /> : null;
   const isVideo = src.toLowerCase().endsWith('.mp4');
   if (isVideo) {
     return (
       <span
+        ref={slotRef}
         className="anim-icon-slot"
         style={{ width: size, height: size, display: 'inline-grid', placeItems: 'center', position: 'relative', flex: 'none' }}
       >
         {!ready && Fallback ? <Fallback size={Math.min(size, 20)} /> : null}
-        <video
-          ref={vidRef}
-          className="anim-icon"
-          src={encodeURI(src)}
-          autoPlay
-          muted
-          loop
-          playsInline
-          preload="metadata"
-          aria-hidden="true"
-          onLoadedData={() => setReady(true)}
-          onError={() => setFailed(true)}
-          style={{
-            width: size,
-            height: size,
-            pointerEvents: 'none',
-            background: 'transparent',
-            position: ready ? 'static' : 'absolute',
-            opacity: ready ? 1 : 0,
-          }}
-        />
+        {inView && (
+          <video
+            ref={vidRef}
+            className="anim-icon"
+            src={encodeURI(src)}
+            autoPlay
+            muted
+            loop
+            playsInline
+            preload="metadata"
+            aria-hidden="true"
+            onLoadedData={() => setReady(true)}
+            onError={() => setFailed(true)}
+            style={{
+              width: size,
+              height: size,
+              pointerEvents: 'none',
+              background: 'transparent',
+              position: ready ? 'static' : 'absolute',
+              opacity: ready ? 1 : 0,
+            }}
+          />
+        )}
       </span>
     );
   }
@@ -75,6 +103,8 @@ export function AnimatedIcon({ src, fallback: Fallback, size = 24 }) {
       src={encodeURI(src)}
       alt=""
       aria-hidden="true"
+      loading="lazy"
+      decoding="async"
       onError={() => setFailed(true)}
       style={{ width: size, height: size }}
     />
@@ -102,6 +132,7 @@ export function ProductArt({ product }) {
         src={imageSrc}
         alt={product.name}
         loading="lazy"
+        decoding="async"
       />
     );
   }

@@ -299,6 +299,25 @@ Deno.serve(async (req: Request) => {
           .select('id, creator_id, sender_name, message, created_at')
           .single();
         if (error) return jsonErr(req, 400, error.message);
+        try {
+          const { data: targetCreator } = await service
+            .from('creators')
+            .select('user_id, name')
+            .eq('id', creatorId)
+            .maybeSingle();
+          if (targetCreator?.user_id && targetCreator.user_id !== ctx.userId) {
+            await service.from('user_notifications').insert({
+              user_id: targetCreator.user_id,
+              title: `New Customer Message from ${msg.sender_name}`.slice(0, 160),
+              description: text.slice(0, 500),
+              type: 'creator',
+              destination: 'Product Performance',
+              is_read: false,
+            });
+          }
+        } catch {
+          // Non-blocking notification
+        }
         return jsonOk(req, msg, 201);
       }
     }

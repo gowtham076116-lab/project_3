@@ -128,20 +128,57 @@ const freshGalleryHighlights = [
   },
 ];
 
-function SafeVideoBanner({ src, poster, alt, className = '', ariaLabel }) {
+function SafeVideoBanner({ src, poster, alt, className = '', ariaLabel, active = true, eagerPoster = false }) {
+  const wrapRef = useRef(null);
+  const vidRef = useRef(null);
+  const [inView, setInView] = useState(eagerPoster);
   const [videoReady, setVideoReady] = useState(false);
   const [videoError, setVideoError] = useState(false);
 
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setInView(true);
+      return undefined;
+    }
+    const obs = new IntersectionObserver(
+      ([entry]) => {
+        if (entry?.isIntersecting) {
+          setInView(true);
+        } else if (vidRef.current && !vidRef.current.paused) {
+          vidRef.current.pause();
+        }
+      },
+      { rootMargin: '200px' }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, []);
+
+  const shouldLoadVideo = Boolean(!videoError && src && active && inView);
+
+  useEffect(() => {
+    const v = vidRef.current;
+    if (!v) return;
+    if (shouldLoadVideo) {
+      v.play?.().catch(() => {});
+    } else if (!v.paused) {
+      v.pause();
+    }
+  }, [shouldLoadVideo]);
+
   return (
-    <div className={`safe-video-wrap ${className}`}>
+    <div ref={wrapRef} className={`safe-video-wrap ${className}`}>
       <img
         src={encodeURI(poster)}
         alt={alt}
-        className={`safe-video-poster ${videoReady && !videoError && src ? 'is-hidden' : ''}`}
-        loading="eager"
+        className={`safe-video-poster ${videoReady && !videoError && src && active ? 'is-hidden' : ''}`}
+        loading={eagerPoster ? 'eager' : 'lazy'}
+        decoding="async"
       />
-      {!videoError && src && (
+      {shouldLoadVideo && (
         <video
+          ref={vidRef}
           className={`safe-video-el ${videoReady ? 'is-ready' : ''}`}
           src={encodeURI(src)}
           poster={encodeURI(poster)}
@@ -172,6 +209,7 @@ export function HomeShowcase({
   liveBanners = [],
   liveCollections = [],
   trackEvent,
+  isVerifiedCreator = false,
 }) {
   const activeProducts = liveProducts && liveProducts.length > 0 ? liveProducts : purchasableProducts;
   const bestsellers = activeProducts.filter((p) => p.bestseller);
@@ -372,6 +410,8 @@ export function HomeShowcase({
                     poster={slide.poster}
                     alt={slide.title}
                     className="showcase-banner-video"
+                    active={idx === slideIdx}
+                    eagerPoster={idx === 0}
                   />
                   <div className="showcase-slide-scrim">
                     <div className="showcase-slide-copy">
@@ -755,7 +795,7 @@ export function HomeShowcase({
             src="/products/happy-creators-hero.jpg"
             alt="Happy Creators — Join us"
             loading="lazy"
-            onClick={() => go('Creator registration')}
+            onClick={() => go(isVerifiedCreator ? 'Creator Dashboard' : 'Creator registration')}
           />
         </div>
         <div className="home-creator-footer">
@@ -767,13 +807,23 @@ export function HomeShowcase({
             </p>
           </div>
           <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              className="btn primary"
-              onClick={() => go('Creator registration')}
-            >
-              Register as a Creator
-            </button>
+            {!isVerifiedCreator ? (
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => go('Creator registration')}
+              >
+                Register as a Creator
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => go('Creator Dashboard')}
+              >
+                Open Creator Studio
+              </button>
+            )}
             <button
               type="button"
               className="btn light"

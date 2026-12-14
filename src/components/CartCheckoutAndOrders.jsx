@@ -56,6 +56,59 @@ const RETURN_REASONS = [
   'Other',
 ];
 
+const ENABLE_DEV_SIMULATION = import.meta.env.VITE_ENABLE_DEV_SIMULATION === 'true';
+
+function isGibberishText(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return true;
+  if (/(.)\1{3,}/i.test(s)) return true;
+  const alphaTokens = s.split(/[^a-zA-Z]+/).filter(Boolean);
+  if (alphaTokens.length === 0) return true;
+  for (const tok of alphaTokens) {
+    if (tok.length >= 6 && /[bcdfghjklmnpqrstvwxyz]{6,}/i.test(tok)) return true;
+    if (tok.length >= 6 && !/[aeiou]/i.test(tok)) return true;
+    if (tok.length >= 12) {
+      const vowels = (tok.match(/[aeiou]/gi) || []).length;
+      if (vowels / tok.length < 0.18) return true;
+    }
+  }
+  return false;
+}
+
+function formatCleanAddress(addr) {
+  if (!addr) return '';
+  if (addr.formatted_address && !/,\s*,/.test(addr.formatted_address)) {
+    return addr.formatted_address;
+  }
+  const parts = [
+    addr.name,
+    addr.line1 || addr.address,
+    addr.city,
+    addr.state,
+    addr.pincode || addr.pin,
+  ]
+    .map((v) => String(v || '').trim())
+    .filter(Boolean);
+  return parts.join(', ');
+}
+
+function resolveRazorpayPreferredMethod(methodName) {
+  const low = String(methodName || '').toLowerCase();
+  if (low === 'upi' || low.includes('razorpay - upi')) return 'upi';
+  if (low.includes('card')) return 'card';
+  if (low.includes('net banking') || low.includes('netbanking')) return 'netbanking';
+  if (low.includes('wallet')) return 'wallet';
+  return undefined;
+}
+
+function formatPaymentDisplayLabel(methodName) {
+  const m = String(methodName || '').trim();
+  if (!m) return 'Razorpay (UPI / Card / NetBanking)';
+  if (m === 'Cash on Delivery' || m === 'Bank Transfer / Invoice') return m;
+  if (/razorpay/i.test(m)) return m;
+  return `Razorpay - ${m}`;
+}
+
 export function CartAndCheckout({
   page,
   cart,
@@ -74,7 +127,7 @@ export function CartAndCheckout({
   const [appliedCoupon, setAppliedCoupon] = useState('');
   const [step, setStep] = useState(1); // 1: Address, 2: Payment, 3: Order Confirmation
   const [deliveryOption, setDeliveryOption] = useState('standard');
-  const [paymentMethod, setPaymentMethod] = useState('UPI');
+  const [paymentMethod, setPaymentMethod] = useState('Razorpay (UPI / Card / NetBanking)');
   const [payOutcome, setPayOutcome] = useState('idle'); // 'idle' | 'initiated' | 'processing' | 'verification' | 'success' | 'pending' | 'failed' | 'cancelled'
   const [submitting, setSubmitting] = useState(false);
   const [lastOrder, setLastOrder] = useState(null);
@@ -103,6 +156,7 @@ export function CartAndCheckout({
           address: profile?.address || '',
           instructions: '',
           city: profile?.city || '',
+          state: profile?.state || '',
           pin: profile?.pin || '',
         },
       ];
@@ -131,6 +185,7 @@ export function CartAndCheckout({
       billingAddress: '',
       instructions: '',
       city: profile?.city || '',
+      state: profile?.state || '',
       pin: profile?.pin || '',
     };
   });
@@ -166,6 +221,7 @@ export function CartAndCheckout({
       billingAddress: '',
       instructions: '',
       city: profile?.city || '',
+      state: profile?.state || '',
       pin: '',
     });
     setErrors({});
@@ -229,13 +285,37 @@ export function CartAndCheckout({
 
   const validateAddress = () => {
     const e = {};
+    const cleanName = String(form.name || '').trim();
     const cleanPhone = String(form.phone || '').replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '');
-    const cleanPin = String(form.pin || '').replace(/\D/g, '');
-    if (!String(form.name || '').trim()) e.name = 'Enter your full name';
-    if (!/^\d{10}$/.test(cleanPhone)) e.phone = 'Enter a valid 10-digit mobile number (e.g. 9845012345)';
-    if (!String(form.address || '').trim()) e.address = 'Enter your delivery address';
-    if (!String(form.city || '').trim()) e.city = 'Enter your city';
-    if (!/^\d{6}$/.test(cleanPin)) e.pin = 'Enter a valid 6-digit PIN code (e.g. 560038)';
+    const cleanAddress = String(form.address || form.line1 || '').trim();
+    const cleanCity = String(form.city || '').trim();
+    const cleanState = String(form.state || '').trim();
+    const cleanPin = String(form.pin || form.pincode || '').replace(/\D/g, '');
+
+    if (!/[a-zA-Z]{2,}/.test(cleanName) || isGibberishText(cleanName)) {
+      e.name = 'Enter a valid full name (at least 2 real letters)';
+    }
+    if (!/^[6-9]\d{9}$/.test(cleanPhone)) {
+      e.phone = 'Enter a valid 10-digit Indian mobile number (starting with 6–9)';
+    }
+    const streetWords = cleanAddress.split(/\s+/).filter((w) => /[a-zA-Z0-9]/.test(w));
+    if (
+      cleanAddress.length < 8 ||
+      streetWords.length < 2 ||
+      !/[aeiou]/i.test(cleanAddress) ||
+      isGibberishText(cleanAddress)
+    ) {
+      e.address = 'Enter a complete street / house / area address (min 8 chars, at least 2 real words)';
+    }
+    if (!/[a-zA-Z]{2,}/.test(cleanCity) || isGibberishText(cleanCity)) {
+      e.city = 'Enter a valid city name';
+    }
+    if (!/[a-zA-Z]{2,}/.test(cleanState) || isGibberishText(cleanState)) {
+      e.state = 'Enter a valid state name (e.g. Tamil Nadu, Karnataka)';
+    }
+    if (!/^[1-9]\d{5}$/.test(cleanPin)) {
+      e.pin = 'Enter a valid 6-digit Indian PIN code (e.g. 560038)';
+    }
     setErrors(e);
     const firstErr = Object.values(e)[0];
     if (firstErr) {
@@ -245,22 +325,42 @@ export function CartAndCheckout({
       }, 40);
       return false;
     }
-    if (cleanPhone !== form.phone || cleanPin !== form.pin) {
-      setForm((prev) => ({ ...prev, phone: cleanPhone, pin: cleanPin }));
+    if (
+      cleanName !== form.name ||
+      cleanPhone !== form.phone ||
+      cleanAddress !== form.address ||
+      cleanCity !== form.city ||
+      cleanState !== form.state ||
+      cleanPin !== form.pin
+    ) {
+      setForm((prev) => ({
+        ...prev,
+        name: cleanName,
+        phone: cleanPhone,
+        address: cleanAddress,
+        city: cleanCity,
+        state: cleanState,
+        pin: cleanPin,
+      }));
     }
     return true;
   };
 
   const saveOrUpdateCurrentAddress = () => {
     if (!validateAddress()) return false;
-    const cleanPhone = form.phone.replace(/[\s\-+()]/g, '').replace(/^91(?=\d{10}$)/, '');
-    const cleanPin = form.pin.replace(/\s+/g, '');
+    const cleanPhone = String(form.phone || '').replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '');
+    const cleanPin = String(form.pin || '').replace(/\D/g, '');
     const normalized = {
       ...form,
+      name: String(form.name || '').trim(),
+      address: String(form.address || '').trim(),
+      city: String(form.city || '').trim(),
+      state: String(form.state || '').trim(),
       label: (form.label || 'Home').trim() || 'Home',
       phone: cleanPhone,
       pin: cleanPin,
     };
+    normalized.formatted_address = formatCleanAddress(normalized);
     if (editingAddressId) {
       const next = savedAddresses.map((a) =>
         a.id === editingAddressId ? { ...normalized, id: editingAddressId } : a
@@ -311,38 +411,57 @@ export function CartAndCheckout({
       delivery: { ...form },
     };
 
-    const finalize = () => {
-      submittingRef.current = false;
-      setSubmitting(false);
+    const finalize = async () => {
       if (modeOutcome === 'failed' || modeOutcome === 'cancelled') {
+        submittingRef.current = false;
+        setSubmitting(false);
         setPayOutcome(modeOutcome);
         return;
       }
-      if (submittedOrderRef.current) return;
-      submittedOrderRef.current = true;
+      if (submittedOrderRef.current) {
+        submittingRef.current = false;
+        setSubmitting(false);
+        return;
+      }
 
+      const preferredMethod = resolveRazorpayPreferredMethod(paymentMethod);
       const maskedMethod =
         paymentMethod === 'Debit / Credit Card' && savedPaymentMethods?.length
-          ? savedPaymentMethods.find((m) => m.isDefault)?.masked ||
-            savedPaymentMethods[0].masked
-          : paymentMethod;
+          ? `Razorpay - ${savedPaymentMethods.find((m) => m.isDefault)?.masked || savedPaymentMethods[0].masked}`
+          : formatPaymentDisplayLabel(paymentMethod);
 
-      const order = onSubmitOrder({
-        delivery: form,
-        deliveryOption,
-        paymentMethod: maskedMethod,
-        paymentState: modeOutcome === 'pending' ? 'To Pay' : 'Confirmed',
-        couponCode: appliedCoupon,
-        discount,
-        gstTax,
-        deliveryFee: pricedItems.length ? deliveryFee : 0,
-        total: finalPayable,
-        unpricedCount,
-      });
-      triggerSheetsSync('order_placed');
-      setLastOrder(order);
-      setLastOrderSnapshot(snapshot);
-      setPayOutcome(modeOutcome);
+      try {
+        const order = await Promise.resolve(
+          onSubmitOrder({
+            delivery: { ...form, formatted_address: formatCleanAddress(form) },
+            deliveryOption,
+            paymentMethod: maskedMethod,
+            preferredMethod,
+            paymentState: modeOutcome === 'pending' ? 'To Pay' : 'Confirmed',
+            couponCode: appliedCoupon,
+            discount,
+            gstTax,
+            deliveryFee: pricedItems.length ? deliveryFee : 0,
+            total: finalPayable,
+            unpricedCount,
+          })
+        );
+        if (!order || order.error) {
+          throw new Error(order?.error || 'Could not place order.');
+        }
+        submittedOrderRef.current = true;
+        triggerSheetsSync('order_placed');
+        setLastOrder(order);
+        setLastOrderSnapshot({ ...snapshot, paymentMethod: maskedMethod });
+        setPayOutcome(modeOutcome);
+      } catch (err) {
+        setToast?.(err?.message || 'Could not complete checkout. Please verify your delivery address.');
+        setStep(1);
+        setPayOutcome('idle');
+      } finally {
+        submittingRef.current = false;
+        setSubmitting(false);
+      }
     };
 
     if (isReduced) {
@@ -667,7 +786,7 @@ export function CartAndCheckout({
                           </div>
                           <span style={{ display: 'block', marginTop: 2 }}>
                             {addr.company ? `${addr.company} · ` : ''}
-                            {addr.address}, {addr.city} – {addr.pin}
+                            {formatCleanAddress({ ...addr, name: '' })}
                           </span>
                           <span className="tiny muted" style={{ display: 'block', marginTop: 2 }}>
                             Phone: {addr.phone}
@@ -796,6 +915,16 @@ export function CartAndCheckout({
                       error={errors.city}
                     />
                     <Field
+                      label="State *"
+                      placeholder="State (e.g. Tamil Nadu)"
+                      value={form.state || ''}
+                      onChange={(v) => {
+                        setForm({ ...form, state: v });
+                        if (errors.state) setErrors((prev) => ({ ...prev, state: '' }));
+                      }}
+                      error={errors.state}
+                    />
+                    <Field
                       label="PIN code *"
                       placeholder="6-digit PIN code"
                       value={form.pin}
@@ -913,7 +1042,8 @@ export function CartAndCheckout({
               >
                 <span style={{ fontSize: 13 }}>
                   <b>Deliver to:</b> {form.company ? `${form.company} · ` : ''}
-                  {form.name}, {form.address}, {form.city} – {form.pin}
+                  {formatCleanAddress(form)}
+                  {form.phone ? ` · Phone: ${form.phone}` : ''}
                 </span>
                 <button
                   type="button"
@@ -925,15 +1055,16 @@ export function CartAndCheckout({
                 </button>
               </div>
 
-              {/* Order Summary & Coupon inside Step 2 */}
+              {/* Itemized Order Summary Bill inside Step 2 */}
               <div className="order-items-table" style={{ marginBottom: 14 }}>
                 {availableItems.map((it, idx) => (
                   <div className="order-item-row" key={`${it.id}-${idx}`}>
                     <ProductArt product={it} />
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <b>{it.name}</b>
-                      <span className="muted tiny" style={{ display: 'block' }}>
-                        {it.packageName ? `${it.packageName} (${it.packageSize})` : it.unit || '100 g'} × {it.qty}
+                      <span className="muted tiny num-tabular" style={{ display: 'block' }}>
+                        {it.packageName ? `${it.packageName} (${it.packageSize})` : it.unit || '100 g'} ·{' '}
+                        {it.qty} × {Number(it.price) > 0 ? money(it.price) : 'Quote'}
                       </span>
                     </div>
                     <b className="num-tabular" style={{ marginLeft: 'auto', flexShrink: 0 }}>
@@ -984,18 +1115,23 @@ export function CartAndCheckout({
                   </div>
                 </>
               )}
+              <div className="summary-line num-tabular">
+                <span>Payment Method</span>
+                <b>{formatPaymentDisplayLabel(paymentMethod)}</b>
+              </div>
               <div className="summary-total num-tabular" style={{ marginBottom: 16 }}>
-                <span>Final Total</span>
+                <span>Grand Total</span>
                 <b>{unpricedCount > 0 ? 'Pending confirmation' : money(finalPayable)}</b>
               </div>
 
               <h4 style={{ margin: '0 0 10px' }}>Select Payment Method</h4>
               <div className="exp-options" style={{ marginBottom: 16 }}>
                 {[
-                  ['UPI', 'Google Pay, PhonePe, Paytm or any UPI ID'],
-                  ['Debit / Credit Card', 'Visa, Mastercard, RuPay (masked token)'],
-                  ['Net Banking', 'All major Indian banks'],
-                  ['Wallets', 'Supported mobile wallets'],
+                  ['Razorpay (UPI / Card / NetBanking)', 'Recommended · Instant UPI, Visa/Mastercard/RuPay & NetBanking'],
+                  ['UPI', 'Google Pay, PhonePe, Paytm via Razorpay UPI'],
+                  ['Debit / Credit Card', 'Visa, Mastercard, RuPay via Razorpay Card'],
+                  ['Net Banking', 'All major Indian banks via Razorpay NetBanking'],
+                  ['Wallets', 'Supported mobile wallets via Razorpay'],
                   ...(mode === 'B2B'
                     ? [['Bank Transfer / Invoice', 'NEFT / RTGS / Net-15 B2B invoice']]
                     : [['Cash on Delivery', 'Pay at doorstep when delivered']]),
@@ -1018,7 +1154,9 @@ export function CartAndCheckout({
               </div>
 
               <p className="muted tiny" style={{ margin: '0 0 14px' }}>
-                Sandbox payment mode: no real card or bank account is charged.
+                {import.meta.env.VITE_RAZORPAY_KEY_ID
+                  ? 'Secured by Razorpay Checkout — live HMAC-SHA256 verified UPI, Card & NetBanking payments.'
+                  : 'Razorpay Checkout (UPI / Card / NetBanking) is wired — online orders save as pending_razorpay until live Razorpay keys are configured.'}
               </p>
 
               <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
@@ -1042,32 +1180,34 @@ export function CartAndCheckout({
                 </button>
               </div>
 
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 12 }}>
-                <button
-                  type="button"
-                  className="btn light sm"
-                  disabled={submitting}
-                  onClick={() => triggerPayment('pending')}
-                >
-                  Simulate pending
-                </button>
-                <button
-                  type="button"
-                  className="btn light sm"
-                  disabled={submitting}
-                  onClick={() => triggerPayment('failed')}
-                >
-                  Simulate failure
-                </button>
-                <button
-                  type="button"
-                  className="btn light sm"
-                  disabled={submitting}
-                  onClick={() => triggerPayment('cancelled')}
-                >
-                  Cancel payment
-                </button>
-              </div>
+              {ENABLE_DEV_SIMULATION && (
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 12 }}>
+                  <button
+                    type="button"
+                    className="btn light sm"
+                    disabled={submitting}
+                    onClick={() => triggerPayment('pending')}
+                  >
+                    Simulate pending
+                  </button>
+                  <button
+                    type="button"
+                    className="btn light sm"
+                    disabled={submitting}
+                    onClick={() => triggerPayment('failed')}
+                  >
+                    Simulate failure
+                  </button>
+                  <button
+                    type="button"
+                    className="btn light sm"
+                    disabled={submitting}
+                    onClick={() => triggerPayment('cancelled')}
+                  >
+                    Cancel payment
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1218,12 +1358,12 @@ export function CartAndCheckout({
                   <span>Est. delivery</span>
                   <b>{lastOrder?.expectedDelivery}</b>
                 </div>
-                {lastOrderSnapshot?.delivery?.address && (
+                {(lastOrderSnapshot?.delivery?.address || lastOrderSnapshot?.delivery?.formatted_address) && (
                   <div>
                     <span>Delivering to</span>
                     <b>
-                      {lastOrderSnapshot.delivery.name}, {lastOrderSnapshot.delivery.city} –{' '}
-                      {lastOrderSnapshot.delivery.pin}
+                      {formatCleanAddress(lastOrderSnapshot.delivery)}
+                      {lastOrderSnapshot.delivery.phone ? ` · ${lastOrderSnapshot.delivery.phone}` : ''}
                     </b>
                   </div>
                 )}
@@ -1235,15 +1375,16 @@ export function CartAndCheckout({
                   style={{ width: '100%', maxWidth: 560, textAlign: 'left', margin: '14px auto' }}
                   data-testid="confirmed-order-summary"
                 >
-                  <h4 style={{ margin: '0 0 10px' }}>Purchased Products &amp; Order Summary</h4>
+                  <h4 style={{ margin: '0 0 10px' }}>Itemized Order Summary Bill</h4>
                   <div className="order-items-table" style={{ marginBottom: 12 }}>
                     {confirmationItems.map((it, idx) => (
                       <div className="order-item-row" key={`${it.id}-${idx}`}>
                         <ProductArt product={it} />
                         <div style={{ minWidth: 0, flex: 1 }}>
                           <b>{it.name}</b>
-                          <span className="muted tiny" style={{ display: 'block' }}>
-                            {it.packageName ? `${it.packageName} (${it.packageSize})` : it.unit || '100 g'} × {it.qty}
+                          <span className="muted tiny num-tabular" style={{ display: 'block' }}>
+                            {it.packageName ? `${it.packageName} (${it.packageSize})` : it.unit || '100 g'} ·{' '}
+                            {it.qty} × {Number(it.price) > 0 ? money(it.price) : 'Quote'}
                           </span>
                         </div>
                         <b className="num-tabular" style={{ marginLeft: 'auto', flexShrink: 0 }}>
@@ -1260,7 +1401,7 @@ export function CartAndCheckout({
                       </div>
                       {lastOrderSnapshot.discount > 0 && (
                         <div className="summary-line num-tabular">
-                          <span>Discount</span>
+                          <span>Discount {lastOrderSnapshot.appliedCoupon ? `(${lastOrderSnapshot.appliedCoupon})` : ''}</span>
                           <b>−{money(lastOrderSnapshot.discount)}</b>
                         </div>
                       )}
@@ -1269,13 +1410,17 @@ export function CartAndCheckout({
                         <b>{money(lastOrderSnapshot.gstTax)}</b>
                       </div>
                       <div className="summary-line num-tabular">
-                        <span>Delivery</span>
+                        <span>Shipping Fee</span>
                         <b>{lastOrderSnapshot.deliveryFee === 0 ? 'Free' : money(lastOrderSnapshot.deliveryFee)}</b>
+                      </div>
+                      <div className="summary-line num-tabular">
+                        <span>Payment Method</span>
+                        <b>{lastOrder?.paymentMethod || lastOrderSnapshot.paymentMethod}</b>
                       </div>
                     </>
                   )}
                   <div className="summary-total num-tabular">
-                    <span>Total Paid</span>
+                    <span>Grand Total</span>
                     <b>
                       {lastOrder?.unpricedCount > 0
                         ? 'Pending quote'
@@ -1443,7 +1588,15 @@ export function OrdersPage({
     setReturnEvidence('');
   };
 
+  const isOrderPaid = (order) =>
+    !order?.cancelled &&
+    ['paid', 'successful', 'captured'].includes(String(order?.paymentStatus || '').toLowerCase());
+
   const downloadInvoice = async (order) => {
+    if (!isOrderPaid(order)) {
+      setToast?.('Invoice is available only after payment is confirmed.');
+      return;
+    }
     const invoicePath = order.invoice_storage_path || order.invoiceStoragePath || '';
 
     if (invoicePath) {
@@ -1535,10 +1688,21 @@ export function OrdersPage({
             active
           />
           <span>
-            <b>Simulated Tracking (Demo):</b> Live courier API is not connected. Advance stages
-            below to test the full 7-step timeline.
+            <b>Live Order Tracking:</b>{' '}
+            {selectedOrder.courier || selectedOrder.awbNumber ? (
+              <>
+                {selectedOrder.courier ? `Courier: ${selectedOrder.courier}` : ''}
+                {selectedOrder.courier && selectedOrder.awbNumber ? ' · ' : ''}
+                {selectedOrder.awbNumber ? `Tracking ID: ${selectedOrder.awbNumber}` : ''}
+                {selectedOrder.expectedDelivery ? ` · Est. delivery: ${selectedOrder.expectedDelivery}` : ''}
+              </>
+            ) : (
+              <>
+                Estimated delivery: {selectedOrder.expectedDelivery || '3–5 business days'} · Updates automatically as Blendsy Operations processes and ships your order.
+              </>
+            )}
           </span>
-          {!selectedOrder.cancelled && stepIdx < TRACKING_STAGES.length - 1 && (
+          {ENABLE_DEV_SIMULATION && !selectedOrder.cancelled && stepIdx < TRACKING_STAGES.length - 1 && (
             <button
               type="button"
               className="btn light sm"
@@ -1557,7 +1721,7 @@ export function OrdersPage({
             {TRACKING_STAGES.map((stage, i) => {
               const reached = !selectedOrder.cancelled && i <= stepIdx;
               const isActive = !selectedOrder.cancelled && i === stepIdx;
-              const ts = selectedOrder.timestamps?.[i] || (i <= 1 ? selectedOrder.date : '');
+              const ts = selectedOrder.timestamps?.[i] || (i === 0 ? selectedOrder.date : '');
               return (
                 <div
                   key={stage}
@@ -1582,30 +1746,76 @@ export function OrdersPage({
         </div>
 
         <div className="form-card" style={{ maxWidth: '100%' }}>
-          <h3>Order Details &amp; Actions</h3>
+          <h3>Order Summary Bill &amp; Actions</h3>
           <div className="order-items-table">
             {(selectedOrder.items || []).map((it, idx) => (
               <div className="order-item-row" key={idx}>
                 <ProductArt product={it} />
                 <div>
                   <b>{it.name}</b>
-                  <span className="muted tiny" style={{ display: 'block' }}>
-                    Qty: <span className="num-tabular">{it.qty}</span> · {it.unit || '100 g'}
+                  <span className="muted tiny num-tabular" style={{ display: 'block' }}>
+                    {it.unit || '100 g'} · {it.qty} × {Number(it.price) > 0 ? money(it.price) : 'Quote'}
                     {it.creatorName ? ` · Seller: ${it.creatorName}` : ' · Seller: Blendsy'}
                   </span>
                 </div>
                 <b className="num-tabular" style={{ marginLeft: 'auto' }}>
-                  {Number(it.price) > 0 ? money(it.price * it.qty) : 'Pending quote'}
+                  {Number(it.price) > 0 ? money(Number(it.price) * Number(it.qty || 1)) : 'Pending quote'}
                 </b>
               </div>
             ))}
           </div>
 
+          {(() => {
+            const calcSubtotal =
+              Number(selectedOrder.subtotal || 0) > 0
+                ? Number(selectedOrder.subtotal)
+                : (selectedOrder.items || []).reduce(
+                    (s, it) => s + Number(it.price || 0) * Number(it.qty || 1),
+                    0
+                  );
+            const calcDiscount = Number(selectedOrder.discount || 0);
+            const calcShipping = Number(selectedOrder.deliveryFee || 0);
+            const calcGst =
+              selectedOrder.gstTax !== undefined && selectedOrder.gstTax !== null
+                ? Number(selectedOrder.gstTax)
+                : Math.max(0, Math.round((calcSubtotal - calcDiscount) * 0.05));
+            const calcTotal = Number(selectedOrder.total || 0);
+            return (
+              <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border, #e7ded0)' }} data-testid="order-details-summary-bill">
+                <div className="summary-line num-tabular">
+                  <span>Subtotal</span>
+                  <b>{money(calcSubtotal)}</b>
+                </div>
+                {calcDiscount > 0 && (
+                  <div className="summary-line num-tabular">
+                    <span>Discount {selectedOrder.couponCode ? `(${selectedOrder.couponCode})` : ''}</span>
+                    <b>−{money(calcDiscount)}</b>
+                  </div>
+                )}
+                <div className="summary-line num-tabular">
+                  <span>GST (5%)</span>
+                  <b>{money(calcGst)}</b>
+                </div>
+                <div className="summary-line num-tabular">
+                  <span>Shipping Fee</span>
+                  <b>{calcShipping === 0 ? 'Free' : money(calcShipping)}</b>
+                </div>
+                <div className="summary-line num-tabular">
+                  <span>Payment Method</span>
+                  <b>{selectedOrder.paymentMethod || 'Razorpay'} ({selectedOrder.paymentStatus || 'Pending'})</b>
+                </div>
+                <div className="summary-total num-tabular">
+                  <span>Grand Total</span>
+                  <b>{selectedOrder.unpricedCount > 0 ? 'Pending confirmation' : money(calcTotal)}</b>
+                </div>
+              </div>
+            );
+          })()}
+
           {selectedOrder.delivery && (
             <p className="muted tiny" style={{ marginTop: 14 }}>
-              Delivery address: {selectedOrder.delivery.name}, {selectedOrder.delivery.address},{' '}
-              {selectedOrder.delivery.city} – {selectedOrder.delivery.pin} · Payment:{' '}
-              {selectedOrder.paymentMethod}
+              Delivery address: {formatCleanAddress(selectedOrder.delivery)}
+              {selectedOrder.delivery.phone ? ` · Phone: ${selectedOrder.delivery.phone}` : ''}
             </p>
           )}
 
@@ -1613,13 +1823,15 @@ export function OrdersPage({
             <button type="button" className="btn primary" onClick={() => onReorder(selectedOrder)}>
               <RotateCcw size={15} /> Buy Again
             </button>
-            <button
-              type="button"
-              className="btn light"
-              onClick={() => downloadInvoice(selectedOrder)}
-            >
-              <Download size={15} /> Download Invoice
-            </button>
+            {isOrderPaid(selectedOrder) && (
+              <button
+                type="button"
+                className="btn light"
+                onClick={() => downloadInvoice(selectedOrder)}
+              >
+                <Download size={15} /> Download Invoice
+              </button>
+            )}
             {!selectedOrder.cancelled && stepIdx < 4 && (
               <button
                 type="button"

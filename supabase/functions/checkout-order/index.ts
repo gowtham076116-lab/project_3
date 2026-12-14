@@ -11,6 +11,98 @@ function subpath(req: Request): string {
   return idx >= 0 ? url.pathname.slice(idx + '/checkout-order'.length) || '/' : url.pathname;
 }
 
+function isGibberishText(raw: string): boolean {
+  const s = String(raw || '').trim();
+  if (!s) return true;
+  if (/(.)\1{3,}/i.test(s)) return true;
+  const alphaTokens = s.split(/[^a-zA-Z]+/).filter(Boolean);
+  if (alphaTokens.length === 0) return true;
+  for (const tok of alphaTokens) {
+    if (tok.length >= 6 && /[bcdfghjklmnpqrstvwxyz]{6,}/i.test(tok)) return true;
+    if (tok.length >= 6 && !/[aeiou]/i.test(tok)) return true;
+    if (tok.length >= 12) {
+      const vowels = (tok.match(/[aeiou]/gi) || []).length;
+      if (vowels / tok.length < 0.18) return true;
+    }
+  }
+  return false;
+}
+
+function validateAndFormatDeliveryAddress(raw: Record<string, unknown> | undefined) {
+  const addr = raw && typeof raw === 'object' ? raw : {};
+  const name = String(addr.name || '').trim();
+  const email = String(addr.email || '').trim();
+  const phone = String(addr.phone || '').replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '');
+  const street = String(addr.line1 || addr.address || '').trim();
+  const city = String(addr.city || '').trim();
+  const state = String(addr.state || '').trim();
+  const pincode = String(addr.pincode || addr.pin || '').replace(/\D/g, '');
+
+  if (!/[a-zA-Z]{2,}/.test(name) || isGibberishText(name)) {
+    return { error: 'Enter a valid full name (at least 2 real letters).' };
+  }
+  if (!/^[6-9]\d{9}$/.test(phone)) {
+    return { error: 'Enter a valid 10-digit Indian mobile number starting with 6–9.' };
+  }
+  const streetWords = street.split(/\s+/).filter((w) => /[a-zA-Z0-9]/.test(w));
+  if (street.length < 8 || streetWords.length < 2 || !/[aeiou]/i.test(street) || isGibberishText(street)) {
+    return { error: 'Enter a complete street / house / area address (at least 8 characters and 2 real words).' };
+  }
+  if (!/[a-zA-Z]{2,}/.test(city) || isGibberishText(city)) {
+    return { error: 'Enter a valid city name.' };
+  }
+  if (state && (!/[a-zA-Z]{2,}/.test(state) || isGibberishText(state))) {
+    return { error: 'Enter a valid state name.' };
+  }
+  if (!/^[1-9]\d{5}$/.test(pincode)) {
+    return { error: 'Enter a valid 6-digit Indian PIN code.' };
+  }
+
+  const formattedAddress = [name, street, city, state, pincode]
+    .map((part) => String(part || '').trim())
+    .filter(Boolean)
+    .join(', ');
+
+  return {
+    cleaned: {
+      ...addr,
+      name,
+      email,
+      phone,
+      line1: street,
+      address: street,
+      city,
+      state,
+      pincode,
+      pin: pincode,
+      formatted_address: formattedAddress,
+    },
+  };
+}
+
+async function notifyCustomer(
+  service: ReturnType<typeof getServiceClient>,
+  userId: string,
+  title: string,
+  description: string,
+  type = 'order',
+  destination = 'My Orders'
+) {
+  if (!userId) return;
+  try {
+    await service.from('user_notifications').insert({
+      user_id: userId,
+      title: title.slice(0, 160),
+      description: description.slice(0, 500),
+      type,
+      destination,
+      is_read: false,
+    });
+  } catch {
+    // Non-blocking notification insert
+  }
+}
+
 function triggerSheetsSyncBackground(reason: string): void {
   const supabaseUrl = (Deno.env.get('SUPABASE_URL') || '').trim().replace(/\/+$/, '');
   const anonKey = (Deno.env.get('SUPABASE_ANON_KEY') || '').trim();
@@ -93,6 +185,11 @@ Deno.serve(async (req: Request) => {
         }
       }
 
+      const addrCheck = validateAndFormatDeliveryAddress(body.deliveryAddress as Record<string, unknown>);
+      if ('error' in addrCheck) {
+        return jsonErr(req, 400, addrCheck.error || 'Please provide a valid delivery address.');
+      }
+
       const requestedChannel = String(body.channel || 'D2C').toUpperCase();
       const effectiveChannel = requestedChannel === 'B2B' && ctx.isApprovedB2B ? 'B2B' : 'D2C';
 
@@ -100,7 +197,7 @@ Deno.serve(async (req: Request) => {
         p_user_id: ctx.userId,
         p_channel: effectiveChannel,
         p_items: preparedItems,
-        p_delivery_address: body.deliveryAddress || {},
+        p_delivery_address: addrCheck.cleaned,
         p_delivery_option: String(body.deliveryOption || 'standard'),
         p_coupon_code: String(body.couponCode || ''),
         p_payment_method: String(body.paymentMethod || 'Razorpay'),
@@ -112,8 +209,15 @@ Deno.serve(async (req: Request) => {
         return jsonErr(req, 400, rpcErr?.message || 'Unable to create order.');
       }
 
+      const orderTotalLabel = `₹${Number(orderResult.total || 0).toLocaleString('en-IN')}`;
       const isCod = String(body.paymentMethod || '').toLowerCase() === 'cash on delivery';
       if (isCod) {
+        await notifyCustomer(
+          service,
+          ctx.userId,
+          `Order #${orderResult.order_id} Confirmed`,
+          `Your fresh spice blend order of ${orderTotalLabel} has been placed (Cash on Delivery).`
+        );
         triggerSheetsSyncBackground('order_created_cod');
         return jsonOk(req, { ...orderResult, provider: 'cod', requiresOnlinePayment: false }, 201);
       }
@@ -131,13 +235,24 @@ Deno.serve(async (req: Request) => {
       const rzpKeyId = (Deno.env.get('RAZORPAY_KEY_ID') || '').trim();
       const rzpKeySecret = (Deno.env.get('RAZORPAY_KEY_SECRET') || '').trim();
       if (!rzpKeyId || !rzpKeySecret) {
-        // Razorpay keys deferred: keep server-priced Pending order in public.orders & sync Customer_Orders sheet
+        // Razorpay keys not yet configured: persist order cleanly as pending_razorpay & notify customer
+        await service
+          .from('orders')
+          .update({ payment_status: 'pending_razorpay', updated_at: new Date().toISOString() })
+          .eq('id', orderResult.order_id);
+        await notifyCustomer(
+          service,
+          ctx.userId,
+          `Order #${orderResult.order_id} Confirmed`,
+          `Your fresh spice blend order of ${orderTotalLabel} has been placed via Razorpay (pending live payment activation).`
+        );
         triggerSheetsSyncBackground('order_created_pending_gateway');
         return jsonOk(
           req,
           {
             ...orderResult,
-            provider: 'pending_gateway',
+            payment_status: 'pending_razorpay',
+            provider: 'pending_razorpay',
             requiresOnlinePayment: false,
             paymentDeferred: true,
           },
@@ -165,6 +280,13 @@ Deno.serve(async (req: Request) => {
         .from('payments')
         .update({ razorpay_order_id: rzpOrder.id, updated_at: new Date().toISOString() })
         .eq('id', orderResult.payment_id);
+
+      await notifyCustomer(
+        service,
+        ctx.userId,
+        `Order #${orderResult.order_id} Created`,
+        `Your fresh spice blend order of ${orderTotalLabel} is ready for Razorpay payment completion.`
+      );
 
       triggerSheetsSyncBackground('order_created_razorpay');
       return jsonOk(
@@ -234,6 +356,12 @@ Deno.serve(async (req: Request) => {
       if (confirmErr) {
         return jsonErr(req, 400, confirmErr.message);
       }
+      await notifyCustomer(
+        service,
+        ctx.userId,
+        `Payment Confirmed — Order #${paymentRow.order_id}`,
+        `Your Razorpay payment (${razorpayPaymentId}) has been verified. Your Blendsy order is now confirmed!`
+      );
       triggerSheetsSyncBackground('order_payment_verified');
       return jsonOk(req, confirmRes);
     }
@@ -317,6 +445,15 @@ Deno.serve(async (req: Request) => {
           .eq('order_id', orderId);
       }
 
+      await notifyCustomer(
+        service,
+        ctx.userId,
+        `Order #${orderId} Cancelled`,
+        `Your order #${orderId} has been cancelled (${nextPaymentStatus}). Reason: ${reason}.`,
+        'order',
+        'My Orders'
+      );
+
       triggerSheetsSyncBackground('order_cancelled');
       return jsonOk(req, { ok: true, orderId, fulfilmentStatus: 'Cancelled', paymentStatus: nextPaymentStatus });
     }
@@ -350,6 +487,15 @@ Deno.serve(async (req: Request) => {
         note: reason,
         actor_email: ctx.email,
       });
+
+      await notifyCustomer(
+        service,
+        ctx.userId,
+        `Return Requested — Order #${orderId}`,
+        `We received your return request for order #${orderId} (${reason}). Our team will review shortly.`,
+        'order',
+        'My Orders'
+      );
 
       return jsonOk(req, { ok: true, orderId, fulfilmentStatus: 'Return Requested' });
     }
@@ -402,6 +548,10 @@ Deno.serve(async (req: Request) => {
     if (path === '/subscriptions' && method === 'POST') {
       const body = await req.json();
       if (!body.consentGiven) return jsonErr(req, 400, 'Explicit recurring subscription consent is required.');
+      const addrCheck = validateAndFormatDeliveryAddress(body.deliveryAddress as Record<string, unknown>);
+      if ('error' in addrCheck) {
+        return jsonErr(req, 400, addrCheck.error || 'Please provide a valid delivery address.');
+      }
       const qty = Math.max(1, Math.min(20, Number(body.quantity || 1)));
 
       const [{ data: prod }, { data: plan }] = await Promise.all([
@@ -417,9 +567,19 @@ Deno.serve(async (req: Request) => {
       if (!plan) return jsonErr(req, 404, 'Subscription plan unavailable.');
 
       const unitPrice = Number(prod.discount_price ?? prod.base_price);
-      const cycleTotal = Number((unitPrice * qty * (1 - Number(plan.discount_percent) / 100)).toFixed(2));
+      const gross = Number((unitPrice * qty).toFixed(2));
+      const discountAmt = Number(((gross * Number(plan.discount_percent)) / 100).toFixed(2));
+      const subtotal = Number((gross - discountAmt).toFixed(2));
+      const gstTax = Number((subtotal * 0.05).toFixed(2));
+      const cycleTotal = Number((subtotal + gstTax).toFixed(2));
+      const amountPaise = Math.round(cycleTotal * 100);
       const today = new Date();
       const nextDate = new Date(today.getTime() + 30 * 86400000).toISOString().slice(0, 10);
+      const freq = String(body.frequency || plan.default_frequency);
+
+      const rzpKeyId = (Deno.env.get('RAZORPAY_KEY_ID') || '').trim();
+      const rzpKeySecret = (Deno.env.get('RAZORPAY_KEY_SECRET') || '').trim();
+      const hasLiveRazorpay = Boolean(rzpKeyId && rzpKeySecret);
 
       const { data: created, error: subErr } = await service
         .from('subscriptions')
@@ -431,16 +591,16 @@ Deno.serve(async (req: Request) => {
           plan_id: plan.id,
           plan_name: plan.name,
           duration_months: plan.duration_months,
-          frequency: String(body.frequency || plan.default_frequency),
+          frequency: freq,
           quantity: qty,
           unit_price: unitPrice,
           discount_percent: plan.discount_percent,
           cycle_total: cycleTotal,
-          delivery_address: body.deliveryAddress || {},
+          delivery_address: addrCheck.cleaned,
           status: 'Active',
           consent_given: true,
           consent_timestamp: today.toISOString(),
-          payment_provider: Deno.env.get('RAZORPAY_KEY_ID') ? 'razorpay' : 'pay_per_cycle',
+          payment_provider: hasLiveRazorpay ? 'razorpay' : 'pay_per_cycle',
           next_billing_date: nextDate,
           next_delivery_date: nextDate,
         })
@@ -454,10 +614,168 @@ Deno.serve(async (req: Request) => {
         scheduled_date: nextDate,
         status: 'Scheduled',
         amount: cycleTotal,
-        note: 'Initial scheduled cycle',
+        note: hasLiveRazorpay ? 'Awaiting Razorpay payment confirmation' : 'Scheduled via Razorpay (pending gateway keys)',
       });
 
-      return jsonOk(req, { subscription: created }, 201);
+      const billNumber = `SUB-${String(created.id).slice(0, 8).toUpperCase()}`;
+      const billSummary = {
+        billNumber,
+        subscriptionId: created.id,
+        productName: prod.name,
+        planName: plan.name,
+        frequency: freq,
+        quantity: qty,
+        unitPrice,
+        gross,
+        discountPercent: Number(plan.discount_percent || 0),
+        discountAmount: discountAmt,
+        subtotal,
+        gstTax,
+        shippingFee: 0,
+        grandTotal: cycleTotal,
+        paymentMethod: 'Razorpay',
+        paymentStatus: hasLiveRazorpay ? 'Pending' : 'pending_razorpay',
+        nextBillingDate: nextDate,
+        nextDeliveryDate: nextDate,
+        deliveryAddress: addrCheck.cleaned.formatted_address,
+        phone: addrCheck.cleaned.phone,
+        issuedAt: today.toISOString(),
+      };
+
+      if (hasLiveRazorpay) {
+        let rzpOrder;
+        try {
+          rzpOrder = await createRazorpayOrder({
+            amountPaise,
+            currency: 'INR',
+            receipt: String(created.id).slice(0, 40),
+            notes: {
+              subscription_id: String(created.id),
+              bill_number: billNumber,
+              user_id: ctx.userId,
+            },
+          });
+        } catch (rzpErr) {
+          return jsonErr(req, 502, (rzpErr as Error).message || 'Razorpay gateway unavailable.');
+        }
+
+        return jsonOk(
+          req,
+          {
+            subscription: created,
+            billSummary,
+            razorpayOrderId: rzpOrder.id,
+            amountPaise: rzpOrder.amount,
+            currency: rzpOrder.currency,
+            keyId: rzpKeyId,
+            requiresOnlinePayment: true,
+          },
+          201
+        );
+      }
+
+      // Razorpay keys deferred: generate full subscription bill & push into Customer Notification Bell
+      await notifyCustomer(
+        service,
+        ctx.userId,
+        `Subscription Bill #${billNumber} — ${prod.name}`,
+        `${plan.name} (${freq}) · ${qty} × ₹${unitPrice.toFixed(2)} = ₹${gross.toFixed(2)} − Discount ₹${discountAmt.toFixed(2)} + GST ₹${gstTax.toFixed(2)} + Free Shipping = Total ₹${cycleTotal.toFixed(2)} (Razorpay pending_razorpay). Next delivery: ${nextDate}.`,
+        'order',
+        'My Pantry'
+      );
+
+      return jsonOk(
+        req,
+        {
+          subscription: created,
+          billSummary,
+          requiresOnlinePayment: false,
+          paymentDeferred: true,
+        },
+        201
+      );
+    }
+
+    const subVerifyMatch = path.match(/^\/subscriptions\/([^/]+)\/verify-payment$/);
+    if (subVerifyMatch && method === 'POST') {
+      const subId = decodeURIComponent(subVerifyMatch[1]);
+      const body = await req.json();
+      const razorpayOrderId = String(body.razorpay_order_id || '').trim();
+      const razorpayPaymentId = String(body.razorpay_payment_id || '').trim();
+      const razorpaySignature = String(body.razorpay_signature || '').trim();
+
+      if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+        return jsonErr(req, 400, 'Missing Razorpay payment verification fields.');
+      }
+
+      const { data: existing } = await service.from('subscriptions').select('*').eq('id', subId).maybeSingle();
+      if (!existing || existing.user_id !== ctx.userId) {
+        return jsonErr(req, 404, 'Subscription not found.');
+      }
+
+      const valid = await verifyRazorpayCheckoutSignature(
+        razorpayOrderId,
+        razorpayPaymentId,
+        razorpaySignature
+      );
+      if (!valid) {
+        return jsonErr(req, 400, 'Invalid Razorpay signature for subscription payment.');
+      }
+
+      await service
+        .from('subscriptions')
+        .update({ status: 'Active', payment_provider: 'razorpay', updated_at: new Date().toISOString() })
+        .eq('id', subId);
+
+      await service
+        .from('subscription_deliveries')
+        .update({ status: 'Paid', note: `Paid via Razorpay (${razorpayPaymentId})` })
+        .eq('subscription_id', subId)
+        .eq('status', 'Scheduled');
+
+      const gross = Number((Number(existing.unit_price) * Number(existing.quantity)).toFixed(2));
+      const discountAmt = Number(((gross * Number(existing.discount_percent || 0)) / 100).toFixed(2));
+      const subtotal = Number((gross - discountAmt).toFixed(2));
+      const gstTax = Number((subtotal * 0.05).toFixed(2));
+      const cycleTotal = Number(existing.cycle_total || (subtotal + gstTax).toFixed(2));
+      const billNumber = `SUB-${String(existing.id).slice(0, 8).toUpperCase()}`;
+      const addrObj = (existing.delivery_address || {}) as Record<string, unknown>;
+
+      const billSummary = {
+        billNumber,
+        subscriptionId: existing.id,
+        razorpayPaymentId,
+        productName: existing.product_name,
+        planName: existing.plan_name,
+        frequency: existing.frequency,
+        quantity: Number(existing.quantity || 1),
+        unitPrice: Number(existing.unit_price || 0),
+        gross,
+        discountPercent: Number(existing.discount_percent || 0),
+        discountAmount: discountAmt,
+        subtotal,
+        gstTax,
+        shippingFee: 0,
+        grandTotal: cycleTotal,
+        paymentMethod: 'Razorpay',
+        paymentStatus: 'Paid',
+        nextBillingDate: existing.next_billing_date,
+        nextDeliveryDate: existing.next_delivery_date,
+        deliveryAddress: String(addrObj.formatted_address || ''),
+        phone: String(addrObj.phone || ''),
+        issuedAt: new Date().toISOString(),
+      };
+
+      await notifyCustomer(
+        service,
+        ctx.userId,
+        `Subscription Bill #${billNumber} Paid — ${existing.product_name}`,
+        `Paid ₹${cycleTotal.toFixed(2)} via Razorpay (${razorpayPaymentId}) · ${existing.plan_name} (${existing.frequency}) · Base ₹${gross.toFixed(2)} − Discount ₹${discountAmt.toFixed(2)} + GST ₹${gstTax.toFixed(2)} + Free Shipping. Next delivery: ${existing.next_delivery_date}.`,
+        'order',
+        'My Pantry'
+      );
+
+      return jsonOk(req, { verified: true, subscription: existing, billSummary });
     }
 
     const subPatchMatch = path.match(/^\/subscriptions\/([^/]+)$/);
@@ -489,6 +807,29 @@ Deno.serve(async (req: Request) => {
         .single();
 
       if (error) return jsonErr(req, 400, error.message);
+
+      if (body.action) {
+        const act = String(body.action).toLowerCase();
+        const actLabel =
+          act === 'pause'
+            ? 'Paused'
+            : act === 'resume'
+              ? 'Resumed'
+              : act === 'cancel'
+                ? 'Cancelled'
+                : act === 'skip'
+                  ? 'Next Delivery Skipped'
+                  : 'Updated';
+        await notifyCustomer(
+          service,
+          ctx.userId,
+          `Subscription ${actLabel} — ${existing.product_name}`,
+          `Your ${existing.plan_name} (${existing.frequency}) subscription status is now ${updated.status}.`,
+          'order',
+          'My Pantry'
+        );
+      }
+
       return jsonOk(req, { subscription: updated });
     }
 

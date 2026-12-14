@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   Award,
   BarChart3,
@@ -45,21 +45,20 @@ import {
   signOutSupabaseWithSync,
   supabase,
 } from '../services/supabaseClient';
-import { AdminDashboardView } from './AdminDashboardView';
-import { AdminContentStudio } from './AdminContentStudio';
-import { AdminStaffManagement } from './AdminStaffManagement';
-import { StaffDashboardView } from './StaffDashboardView';
-import { AdminSubscriptions } from './AdminSubscriptions';
-import { AdminCreatorHub } from './AdminCreatorHub';
-import { AdminEditorialCms } from './AdminEditorialCms';
-import { AdminAddProduct } from './AdminAddProduct';
-import { AdminAnalyticsWorkspace, AdminReportsWorkspace } from './AdminAnalyticsReports';
-import {
-  AdminCustomerIntelligenceView,
-  AdminDailySalesView,
-  AdminProductPerformanceView,
-  AdminRevenueAnalyticsView,
-} from './AdminBIViews';
+const AdminDashboardView = lazy(() => import('./AdminDashboardView').then((m) => ({ default: m.AdminDashboardView })));
+const AdminContentStudio = lazy(() => import('./AdminContentStudio').then((m) => ({ default: m.AdminContentStudio })));
+const AdminStaffManagement = lazy(() => import('./AdminStaffManagement').then((m) => ({ default: m.AdminStaffManagement })));
+const StaffDashboardView = lazy(() => import('./StaffDashboardView').then((m) => ({ default: m.StaffDashboardView })));
+const AdminSubscriptions = lazy(() => import('./AdminSubscriptions').then((m) => ({ default: m.AdminSubscriptions })));
+const AdminCreatorHub = lazy(() => import('./AdminCreatorHub').then((m) => ({ default: m.AdminCreatorHub })));
+const AdminEditorialCms = lazy(() => import('./AdminEditorialCms').then((m) => ({ default: m.AdminEditorialCms })));
+const AdminAddProduct = lazy(() => import('./AdminAddProduct').then((m) => ({ default: m.AdminAddProduct })));
+const AdminAnalyticsWorkspace = lazy(() => import('./AdminAnalyticsReports').then((m) => ({ default: m.AdminAnalyticsWorkspace })));
+const AdminReportsWorkspace = lazy(() => import('./AdminAnalyticsReports').then((m) => ({ default: m.AdminReportsWorkspace })));
+const AdminCustomerIntelligenceView = lazy(() => import('./AdminBIViews').then((m) => ({ default: m.AdminCustomerIntelligenceView })));
+const AdminDailySalesView = lazy(() => import('./AdminBIViews').then((m) => ({ default: m.AdminDailySalesView })));
+const AdminProductPerformanceView = lazy(() => import('./AdminBIViews').then((m) => ({ default: m.AdminProductPerformanceView })));
+const AdminRevenueAnalyticsView = lazy(() => import('./AdminBIViews').then((m) => ({ default: m.AdminRevenueAnalyticsView })));
 import { AdminInventory, AdminOrders, AdminProducts } from './AdminCoreModules';
 import {
   AdminB2B,
@@ -844,7 +843,7 @@ export function AdminApp({ onGlobalLogout, initialAdmin = null } = {}) {
               </button>
             </div>
           ) : (
-            <>
+            <Suspense fallback={<div className="admin-panel" style={{ padding: 28, textAlign: 'center' }}>Loading module...</div>}>
               {route === '/admin/staff-dashboard' && (
                 <StaffDashboardView navigate={navigate} toast={setToast} />
               )}
@@ -910,7 +909,7 @@ export function AdminApp({ onGlobalLogout, initialAdmin = null } = {}) {
               {(route === '/admin/settings' || route === '/admin/logs') && (
                 <AdminSettings admin={admin} setToast={setToast} viewMode={route === '/admin/logs' ? 'logs' : 'settings'} />
               )}
-            </>
+            </Suspense>
           )}
           <footer className="admin-footer">
             <div className="admin-footer-inner">

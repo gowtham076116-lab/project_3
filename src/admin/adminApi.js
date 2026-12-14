@@ -243,27 +243,153 @@ export async function adminFetch(path, options = {}) {
       }
 
       if (method === 'GET' && subRoute.startsWith('/creators/overview') && Array.isArray(data?.creators)) {
+        const creatorsList = data.creators || [];
         const subs = data.submissions || [];
         const comms = data.commissions || [];
         const evts = data.events || [];
-        data.creatorDirectory = data.creators.map((c) => {
+        const creatorDirectory = creatorsList.map((c) => {
           const cSubs = subs.filter((s) => s.creator_id === c.id);
           const cComms = comms.filter((cm) => cm.creator_id === c.id);
           const cEvts = evts.filter((ev) => ev.creator_id === c.id);
+          const accountStatus = String(c.account_status || 'active').toLowerCase();
+          const approvalStatus = String(c.approval_status || 'approved').toLowerCase();
           return {
             ...c,
             avatar: c.avatar_url || '/products/image-10.jpg',
-            verifiedEmail: Boolean(c.verified_email),
-            accountStatus: c.account_status || 'active',
-            approvalStatus: c.approval_status || 'approved',
+            verifiedEmail: c.verified_email != null ? Boolean(c.verified_email) : Boolean(c.email),
+            accountStatus,
+            approvalStatus,
             invitationStatus: c.invitation_status || 'accepted',
             createdAt: c.created_at,
+            lastLoginAt: c.last_login_at || null,
+            submissionsCount: cSubs.length,
             publishedCount: cSubs.filter((s) => ['Published', 'Approved'].includes(s.status)).length,
             pendingCount: cSubs.filter((s) => ['Submitted', 'Under Review'].includes(s.status)).length,
-            totalSales: cComms.reduce((s, cm) => s + Number(cm.gross_amount || 0), 0),
+            totalSales: cComms.reduce((sum, cm) => sum + Number(cm.gross_amount || 0), 0),
+            totalCommission: cComms.reduce((sum, cm) => sum + Number(cm.commission_amount || 0), 0),
             views: cEvts.filter((e) => e.event_type === 'view').length,
           };
         });
+        data.creatorDirectory = creatorDirectory;
+
+        if (!data.kpis) {
+          const totalCreators = creatorDirectory.length;
+          const activeCreators = creatorDirectory.filter(
+            (c) => c.accountStatus === 'active' && c.approvalStatus === 'approved'
+          ).length;
+          const newApplications = creatorDirectory.filter((c) => c.approvalStatus === 'pending').length;
+          const pendingSubmissions = subs.filter((s) => ['Submitted', 'Under Review'].includes(s.status)).length;
+          const approvedProducts = subs.filter((s) => ['Approved', 'Published'].includes(s.status)).length;
+          const publishedProducts = subs.filter((s) => s.status === 'Published').length;
+          const totalCreatorSales = comms.reduce((sum, cm) => sum + Number(cm.gross_amount || 0), 0);
+          const totalCommissions = comms.reduce((sum, cm) => sum + Number(cm.commission_amount || 0), 0);
+
+          data.kpis = {
+            totalCreators,
+            activeCreators,
+            newApplications,
+            pendingSubmissions,
+            approvedProducts,
+            publishedProducts,
+            totalCreatorSales,
+            totalCommissions,
+            revenueGrowthPct: 0,
+          };
+        }
+
+        if (!data.topCreators) {
+          data.topCreators = [...creatorDirectory]
+            .sort((a, b) => (b.totalSales - a.totalSales) || (b.publishedCount - a.publishedCount) || (b.views - a.views))
+            .slice(0, 5);
+        }
+
+        if (!data.charts) {
+          const now = new Date();
+          const months = [];
+          for (let i = 5; i >= 0; i--) {
+            const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+            const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+            const label = d.toLocaleString('en-IN', { month: 'short', year: '2-digit' });
+            months.push({ key, month: label, sales: 0, submissions: 0, registrations: 0 });
+          }
+          const monthMap = new Map(months.map((m) => [m.key, m]));
+          creatorDirectory.forEach((c) => {
+            const k = String(c.createdAt || '').slice(0, 7);
+            if (monthMap.has(k)) monthMap.get(k).registrations += 1;
+          });
+          subs.forEach((s) => {
+            const k = String(s.created_at || '').slice(0, 7);
+            if (monthMap.has(k)) monthMap.get(k).submissions += 1;
+          });
+          comms.forEach((cm) => {
+            const k = String(cm.created_at || '').slice(0, 7);
+            if (monthMap.has(k)) monthMap.get(k).sales += Number(cm.gross_amount || 0);
+          });
+
+          const statuses = ['Draft', 'Submitted', 'Under Review', 'Changes Requested', 'Approved', 'Published', 'Rejected'];
+          data.charts = {
+            monthlyTrend: months.map(({ month, sales, submissions: subCnt, registrations }) => ({
+              month,
+              sales,
+              submissions: subCnt,
+              registrations,
+            })),
+            statusBreakdown: statuses.map((st) => ({
+              status: st,
+              count: subs.filter((s) => s.status === st).length,
+            })),
+          };
+        }
+
+        if (!data.topCreatorProducts) {
+          const productStats = subs
+            .filter((s) => ['Published', 'Approved'].includes(s.status))
+            .map((s) => {
+              const pEvts = evts.filter((e) => e.submission_id === s.id || (s.published_product_id && e.product_id === s.published_product_id));
+              const views = pEvts.filter((e) => e.event_type === 'view').length;
+              const addToCarts = pEvts.filter((e) => e.event_type === 'add_to_cart').length;
+              const sales = pEvts.filter((e) => e.event_type === 'purchase').length;
+              const revenue = comms
+                .filter((cm) => cm.product_id && cm.product_id === s.published_product_id)
+                .reduce((sum, cm) => sum + Number(cm.gross_amount || 0), 0);
+              return {
+                id: s.id,
+                name: s.name,
+                creatorName: s.creator_name || '',
+                views,
+                addToCarts,
+                sales,
+                revenue,
+                conversionRate: views > 0 ? Number(((sales / views) * 100).toFixed(1)) : 0,
+              };
+            })
+            .sort((a, b) => (b.revenue - a.revenue) || (b.views - a.views));
+
+          data.topCreatorProducts = productStats.slice(0, 5);
+          if (!data.platformAnalytics) {
+            const totalViews = evts.filter((e) => e.event_type === 'view').length;
+            const totalCarts = evts.filter((e) => e.event_type === 'add_to_cart').length;
+            const totalPurchases = evts.filter((e) => e.event_type === 'purchase').length;
+            data.platformAnalytics = {
+              overview: {
+                totalViews,
+                totalAddToCarts: totalCarts,
+                totalPurchases,
+                conversionRate: totalViews > 0 ? Number(((totalPurchases / totalViews) * 100).toFixed(1)) : 0,
+              },
+              funnel: [
+                { stage: 'Views', count: totalViews },
+                { stage: 'Add to Cart', count: totalCarts },
+                { stage: 'Purchases', count: totalPurchases },
+              ],
+              commissions: {
+                totalGross: data.kpis.totalCreatorSales,
+                totalCommission: data.kpis.totalCommissions,
+              },
+              products: productStats,
+            };
+          }
+        }
       }
 
       if (method === 'GET' && subRoute.startsWith('/creators/submissions') && Array.isArray(data?.submissions)) {

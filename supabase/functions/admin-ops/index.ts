@@ -824,7 +824,27 @@ Deno.serve(async (req: Request) => {
         service.from('creator_commissions').select('*').order('created_at', { ascending: false }),
         service.from('creator_analytics_events').select('*').order('created_at', { ascending: false }).limit(500),
       ]);
-      return jsonOk(req, { creators: creators || [], submissions: submissions || [], commissions: commissions || [], events: events || [] });
+      const cList = creators || [];
+      const sList = submissions || [];
+      const cmList = commissions || [];
+      const kpis = {
+        totalCreators: cList.length,
+        activeCreators: cList.filter(
+          (c: any) =>
+            String(c.account_status || 'active').toLowerCase() === 'active' &&
+            String(c.approval_status || 'approved').toLowerCase() === 'approved'
+        ).length,
+        newApplications: cList.filter(
+          (c: any) => String(c.approval_status || '').toLowerCase() === 'pending'
+        ).length,
+        pendingSubmissions: sList.filter((s: any) => ['Submitted', 'Under Review'].includes(String(s.status))).length,
+        approvedProducts: sList.filter((s: any) => ['Approved', 'Published'].includes(String(s.status))).length,
+        publishedProducts: sList.filter((s: any) => String(s.status) === 'Published').length,
+        totalCreatorSales: cmList.reduce((sum: number, cm: any) => sum + Number(cm.gross_amount || 0), 0),
+        totalCommissions: cmList.reduce((sum: number, cm: any) => sum + Number(cm.commission_amount || 0), 0),
+        revenueGrowthPct: 0,
+      };
+      return jsonOk(req, { creators: cList, submissions: sList, commissions: cmList, events: events || [], kpis });
     }
 
     if (path === '/creators/submissions' && method === 'GET') {
@@ -847,6 +867,8 @@ Deno.serve(async (req: Request) => {
         bio: String(body.bio || ''),
         commission_rate: Number(body.commission_rate ?? 10),
         approval_status: 'approved',
+        account_status: 'active',
+        verified_email: body.verifiedEmail !== false,
         invitation_status: 'invited',
         invite_token_hash: tokenHash,
         invited_at: new Date().toISOString(),

@@ -2807,8 +2807,13 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
             </div>
             <div className="footer-col">
               <b>Discover</b>
-              <button type="button" onClick={() => go('Blend Creators')}>Blend Creators</button>
-              <button type="button" onClick={() => go('Creator registration')}>
+              {!user?.isVerifiedCreator && (
+                <button type="button" onClick={() => go('Blend Creators')}>Blend Creators</button>
+              )}
+              <button
+                type="button"
+                onClick={() => (user?.isVerifiedCreator ? choose('CREATOR') : go('Creator registration'))}
+              >
                 Become a Creator
               </button>
               <button type="button" onClick={() => go('My Blend')}>My Blend</button>

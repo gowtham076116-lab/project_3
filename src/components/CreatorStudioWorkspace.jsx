@@ -108,14 +108,21 @@ export function CreatorAccessRestrictedGuard({ user, onRequireAuth, onInviteAcce
     setErr('');
     setSubmitting(true);
     try {
-      const res = await fetch('/api/creator/accept-invite', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ inviteToken: inviteToken.trim() }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Could not verify creator invitation.');
+      if (isSupabaseConfigured()) {
+        await invokeEdgeFunction('creator-studio/accept-invite', {
+          method: 'POST',
+          body: { inviteToken: inviteToken.trim() },
+        });
+      } else {
+        const res = await fetch('/api/creator/accept-invite', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ inviteToken: inviteToken.trim() }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || 'Could not verify creator invitation.');
+      }
       setToast?.('Creator invitation verified! Welcome to your Blendsy Creator Workspace.');
       onInviteAccepted?.();
     } catch (error) {

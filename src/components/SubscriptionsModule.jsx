@@ -13,8 +13,19 @@ import {
   XCircle,
 } from 'lucide-react';
 import { money } from '../data/catalog';
+import { invokeEdgeFunction, isSupabaseConfigured } from '../services/supabaseClient';
 
 const FREQUENCIES = ['Every 15 days', 'Every 30 days', 'Every 45 days', 'Every 60 days', 'Every 90 days'];
+
+function normalizeSubscriptionRow(s) {
+  if (!s) return s;
+  return {
+    ...s,
+    reminderEnabled: typeof s.reminderEnabled === 'boolean' ? s.reminderEnabled : Boolean(s.reminder_enabled),
+    deliveryAddress: s.deliveryAddress || s.delivery_address || {},
+    deliveries: s.deliveries || s.subscription_deliveries || [],
+  };
+}
 
 export function SubscribeProductModal({ product, user, onClose, onCreated, setToast, onRequireAuth }) {
   const [plans, setPlans] = useState([]);
@@ -34,15 +45,32 @@ export function SubscribeProductModal({ product, user, onClose, onCreated, setTo
   const [error, setError] = useState('');
 
   useEffect(() => {
-    fetch('/api/subscriptions/plans', { credentials: 'include' })
-      .then((r) => r.json())
-      .then((d) => {
+    let active = true;
+    const loadPlans = async () => {
+      try {
+        let d;
+        if (isSupabaseConfigured()) {
+          d = await invokeEdgeFunction('catalog/subscriptions/plans', { method: 'GET' });
+        } else {
+          const r = await fetch('/api/subscriptions/plans', { credentials: 'include' });
+          d = await r.json();
+        }
+        if (!active || !d) return;
         const list = d.plans || [];
         setPlans(list);
-        setPaymentInfo(d.paymentIntegration || null);
+        setPaymentInfo(
+          d.paymentIntegration ||
+            (d.provider ? { provider: d.provider, active: d.provider === 'razorpay' } : null)
+        );
         if (list.length > 0) setPlanId(String(list[0].id));
-      })
-      .catch(() => {});
+      } catch {
+        // leave empty safely
+      }
+    };
+    loadPlans();
+    return () => {
+      active = false;
+    };
   }, []);
 
   if (!product) return null;
@@ -73,23 +101,34 @@ export function SubscribeProductModal({ product, user, onClose, onCreated, setTo
     }
     setSubmitting(true);
     try {
-      const res = await fetch('/api/subscriptions', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          productId: product.productId || product.id,
-          productName: product.name,
-          planId: Number(selectedPlan?.id),
-          frequency,
-          quantity,
-          deliveryAddress: address,
-          consentGiven: true,
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Could not create subscription.');
-      setToast?.(`Subscribed to ${product.name} (${selectedPlan?.name}) · Order ${data.orderId}`);
+      const payload = {
+        productId: product.productId || product.id,
+        productName: product.name,
+        planId: Number(selectedPlan?.id),
+        frequency,
+        quantity,
+        deliveryAddress: address,
+        consentGiven: true,
+      };
+      let data;
+      if (isSupabaseConfigured()) {
+        data = await invokeEdgeFunction('checkout-order/subscriptions', {
+          method: 'POST',
+          body: payload,
+        });
+      } else {
+        const res = await fetch('/api/subscriptions', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || 'Could not create subscription.');
+      }
+      setToast?.(
+        `Subscribed to ${product.name} (${selectedPlan?.name})${data?.orderId ? ` · Order ${data.orderId}` : ''}`
+      );
       onCreated?.(data);
       onClose();
     } catch (err) {
@@ -286,9 +325,16 @@ export function MySubscriptionsPanel({ user, onOpenSubscribePicker, setToast, on
     }
     setLoading(true);
     try {
-      const res = await fetch('/api/subscriptions/my', { credentials: 'include' });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) setSubs(data.subscriptions || []);
+      if (isSupabaseConfigured()) {
+        const data = await invokeEdgeFunction('checkout-order/subscriptions', { method: 'GET' });
+        setSubs((data?.subscriptions || []).map(normalizeSubscriptionRow));
+      } else {
+        const res = await fetch('/api/subscriptions/my', { credentials: 'include' });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) setSubs((data.subscriptions || []).map(normalizeSubscriptionRow));
+      }
+    } catch {
+      setSubs([]);
     } finally {
       setLoading(false);
     }
@@ -300,14 +346,21 @@ export function MySubscriptionsPanel({ user, onOpenSubscribePicker, setToast, on
 
   const mutateSub = async (id, payload, successMsg) => {
     try {
-      const res = await fetch(`/api/subscriptions/${encodeURIComponent(id)}`, {
-        method: 'PATCH',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Could not update subscription.');
+      if (isSupabaseConfigured()) {
+        await invokeEdgeFunction(`checkout-order/subscriptions/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: payload,
+        });
+      } else {
+        const res = await fetch(`/api/subscriptions/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || 'Could not update subscription.');
+      }
       setToast?.(successMsg);
       setEditingSub(null);
       await load();

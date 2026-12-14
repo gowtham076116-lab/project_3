@@ -15,6 +15,7 @@ import {
 import { money, recipes as catalogRecipes, reelsData } from '../data/catalog';
 import { Empty, Field, PageIntro } from './SharedUI';
 import { CreatorStudioWorkspace } from './CreatorStudioWorkspace';
+import { invokeEdgeFunction, isSupabaseConfigured } from '../services/supabaseClient';
 
 function sanitizeCreatorList(rawCreators) {
   const seen = new Set();
@@ -618,18 +619,33 @@ export function CreatorProfilePage({
   useEffect(() => {
     if (!creator?.id) return;
     let active = true;
-    fetch(`/api/creators/${encodeURIComponent(creator.id)}/messages`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
+    const loadMessages = async () => {
+      try {
+        if (isSupabaseConfigured()) {
+          if (!user) return;
+          const data = await invokeEdgeFunction(
+            `catalog/creators/${encodeURIComponent(creator.id)}/messages`,
+            { method: 'GET' }
+          );
+          if (active && Array.isArray(data?.messages)) {
+            setSentMessages(data.messages);
+          }
+          return;
+        }
+        const r = await fetch(`/api/creators/${encodeURIComponent(creator.id)}/messages`);
+        const data = r.ok ? await r.json() : null;
         if (active && Array.isArray(data?.messages)) {
           setSentMessages(data.messages);
         }
-      })
-      .catch(() => { });
+      } catch {
+        // leave empty safely
+      }
+    };
+    loadMessages();
     return () => {
       active = false;
     };
-  }, [creator?.id]);
+  }, [creator?.id, user?.id]);
 
   if (!creator) return null;
 
@@ -651,19 +667,39 @@ export function CreatorProfilePage({
     if (!trimmed) return;
     setSendingMsg(true);
     try {
-      const res = await fetch(`/api/creators/${encodeURIComponent(creator.id)}/messages`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          senderName: user?.name || 'Blendsy Customer',
-          senderEmail: user?.email || '',
-          message: trimmed,
-        }),
-      });
-      if (!res.ok) throw new Error('Could not send message');
-      const saved = await res.json();
+      let saved;
+      if (isSupabaseConfigured()) {
+        saved = await invokeEdgeFunction(
+          `catalog/creators/${encodeURIComponent(creator.id)}/messages`,
+          {
+            method: 'POST',
+            body: {
+              senderName: user?.name || 'Blendsy Customer',
+              senderEmail: user?.email || '',
+              message: trimmed,
+            },
+          }
+        );
+      } else {
+        const res = await fetch(`/api/creators/${encodeURIComponent(creator.id)}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            senderName: user?.name || 'Blendsy Customer',
+            senderEmail: user?.email || '',
+            message: trimmed,
+          }),
+        });
+        if (!res.ok) throw new Error('Could not send message');
+        saved = await res.json();
+      }
       setSentMessages((old) => [
-        { id: saved.id, sender_name: saved.senderName, message: saved.message, created_at: saved.createdAt },
+        {
+          id: saved.id,
+          sender_name: saved.sender_name || saved.senderName || user?.name || 'Blendsy Customer',
+          message: saved.message,
+          created_at: saved.created_at || saved.createdAt || new Date().toISOString(),
+        },
         ...old,
       ]);
       setMsgText('');

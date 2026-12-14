@@ -69,23 +69,25 @@ export function EditorialLookbookSection({ onOpenProduct, add, setToast, livePro
           // Fall through to local API / static fallback
         }
       }
-      try {
-        const res = await fetch('/api/editorial');
-        if (res.ok) {
-          const d = await res.json();
-          if (active && Array.isArray(d?.stories) && d.stories.length > 0) {
-            setStories(
-              d.stories.map((s) => ({
-                ...s,
-                relatedProducts: resolveRelated(s.relatedProducts),
-              }))
-            );
-            setLoading(false);
-            return;
+      if (!isSupabaseConfigured()) {
+        try {
+          const res = await fetch('/api/editorial');
+          if (res.ok) {
+            const d = await res.json();
+            if (active && Array.isArray(d?.stories) && d.stories.length > 0) {
+              setStories(
+                d.stories.map((s) => ({
+                  ...s,
+                  relatedProducts: resolveRelated(s.relatedProducts),
+                }))
+              );
+              setLoading(false);
+              return;
+            }
           }
+        } catch {
+          // Fallback below
         }
-      } catch {
-        // Fallback below
       }
       if (active) {
         setStories(

@@ -78,9 +78,9 @@ Deno.serve(async (req: Request) => {
         bio: String(body.bio || '').slice(0, 1000),
         social_links: String(body.socialLinks || body.social || '').slice(0, 400),
         verified_email: true,
-        approval_status: 'approved',
+        approval_status: 'pending',
         account_status: 'active',
-        invitation_status: 'accepted',
+        invitation_status: 'not_sent',
         updated_at: new Date().toISOString(),
       };
 
@@ -98,13 +98,47 @@ Deno.serve(async (req: Request) => {
             .single();
 
       if (error) return jsonErr(req, 400, error.message);
-      await service.from('user_roles').upsert({ user_id: ctx.userId, role: 'creator' }, { onConflict: 'user_id,role' });
+
+      // Notify customer that application is pending Admin review
+      try {
+        await service.from('user_notifications').insert({
+          user_id: ctx.userId,
+          title: 'Creator Application Submitted',
+          message: 'Your creator application has been sent to the Blendsy Admin team. Your Creator Workspace will unlock once approved.',
+          type: 'creator_application',
+          destination: 'Home',
+          is_read: false,
+        });
+      } catch {
+        // Non-blocking notification
+      }
+
+      // Notify all Super Admins about the new Creator application
+      try {
+        const { data: adminRoles } = await service.from('user_roles').select('user_id').eq('role', 'super_admin');
+        const adminIds = Array.from(new Set((adminRoles || []).map((r: { user_id: string }) => r.user_id).filter(Boolean)));
+        if (adminIds.length > 0) {
+          await service.from('user_notifications').insert(
+            adminIds.map((aid) => ({
+              user_id: aid,
+              title: `New Creator Application — ${name.slice(0, 80)}`,
+              message: `${name} (${normalizedEmail}) applied to join Blendsy Creators. Open Admin → Creators → Creator Applications to approve or reject.`,
+              type: 'creator_application',
+              destination: '/admin/creators',
+              is_read: false,
+            }))
+          );
+        }
+      } catch {
+        // Non-blocking admin notification
+      }
+
       try {
         await service.rpc('log_user_sheet_event', { p_event_type: 'USER_UPSERT', p_user_id: ctx.userId });
       } catch {
         // Non-blocking sheet outbox log
       }
-      return jsonOk(req, { creator: created }, 201);
+      return jsonOk(req, { creator: created, pendingApproval: true }, 201);
     }
 
     // 2. POST /accept-invite

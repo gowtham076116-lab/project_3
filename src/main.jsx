@@ -1598,27 +1598,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
         persistError = efErr;
       }
 
-      // Secondary atomic fallback: SECURITY DEFINER RPC register_self_as_creator
-      if (!persistedRow) {
-        try {
-          const { data: rpcRow, error: rpcErr } = await supabase.rpc('register_self_as_creator', {
-            p_name: newCreator.name,
-            p_handle: newCreator.handle,
-            p_speciality: newCreator.speciality,
-            p_location: newCreator.location,
-            p_bio: newCreator.bio,
-            p_avatar_url: safeAvatar,
-            p_social_links: appForm.social || '',
-          });
-          if (rpcErr) throw rpcErr;
-          persistedRow = rpcRow || null;
-          persistError = null;
-        } catch (rpcErr) {
-          persistError = rpcErr;
-        }
-      }
-
-      // Tertiary direct RLS fallback: upsert directly into public.creators as owner
+      // Secondary direct RLS fallback: upsert directly into public.creators as pending approval
       if (!persistedRow) {
         try {
           const fallbackHandle = `${newCreator.handle}.${String(user.id).replace(/-/g, '').slice(0, 6)}`;
@@ -1636,9 +1616,9 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
                 bio: newCreator.bio,
                 social_links: appForm.social || '',
                 verified_email: true,
-                approval_status: 'approved',
+                approval_status: 'pending',
                 account_status: 'active',
-                invitation_status: 'accepted',
+                invitation_status: 'not_sent',
                 updated_at: new Date().toISOString(),
               },
               { onConflict: 'user_id' }
@@ -1654,38 +1634,17 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
       }
 
       if (persistedRow) {
-        newCreator = {
-          ...newCreator,
-          id: persistedRow.id || newCreator.id,
-          userId: persistedRow.user_id || user.id,
-          handle: persistedRow.handle || newCreator.handle,
-          avatar: persistedRow.avatar_url || newCreator.avatar,
-          approvalStatus: 'Active Creator',
-        };
-        triggerSheetsSync('creator_registered');
+        triggerSheetsSync('creator_application_submitted');
+        loadNotifications();
+        setToast('Creator application submitted! Admin has been notified — your Creator Workspace will unlock once approved.');
       } else if (persistError) {
-        setToast(persistError.message || 'Could not save creator profile to Supabase. Please retry.');
+        setToast(persistError.message || 'Could not submit creator application. Please retry.');
         throw persistError;
       }
+      return;
     }
 
-    setRegisteredCreator(newCreator);
-    localStorage.setItem('blendsy-my-creator-profile', JSON.stringify(newCreator));
-    const nextCreators = [newCreator, ...creators.filter((c) => c.userId !== newCreator.userId && c.id !== newCreator.id)];
-    setCreators(nextCreators);
-    localStorage.setItem('blendsy-creators', JSON.stringify(nextCreators));
-
-    if (user) {
-      const updatedUser = {
-        ...user,
-        isVerifiedCreator: true,
-        creatorId: newCreator.id,
-        roles: Array.from(new Set([...(user.roles || ['customer']), 'creator'])),
-        creatorProfile: newCreator,
-      };
-      setUser(updatedUser);
-      localStorage.setItem('blendsy-current-user', JSON.stringify(updatedUser));
-    }
+    setToast('Creator application submitted for Admin approval.');
   };
 
   const saveQuickBlend = () => {

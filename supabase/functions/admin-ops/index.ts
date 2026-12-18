@@ -987,24 +987,71 @@ Deno.serve(async (req: Request) => {
     if (creatorPatch && method === 'PATCH') {
       if (!hasStaffPermission(ctx, 'recipes', 'edit')) return jsonErr(req, 403, 'Forbidden');
       const body = await req.json();
-      const { data: updated, error } = await service.from('creators').update({
-        ...(body.approval_status ? { approval_status: body.approval_status } : {}),
-        ...(body.account_status ? { account_status: body.account_status } : {}),
-        ...(body.commission_rate !== undefined ? { commission_rate: Number(body.commission_rate) } : {}),
-        ...(body.rejection_reason !== undefined ? { rejection_reason: body.rejection_reason } : {}),
-        ...(body.admin_notes !== undefined ? { admin_notes: body.admin_notes } : {}),
+      const nextApproval = body.approval_status ?? body.approvalStatus;
+      const rawAccount = body.account_status ?? body.accountStatus;
+      const nextAccount = rawAccount === 'deactivated' ? 'suspended' : rawAccount;
+      const nextRate = body.commission_rate ?? body.commissionRate;
+      const nextRej = body.rejection_reason ?? body.rejectionReason;
+      const nextNotes = body.admin_notes ?? body.adminNotes;
+
+      const patchFields: Record<string, unknown> = {
+        ...(nextApproval ? { approval_status: nextApproval } : {}),
+        ...(nextAccount ? { account_status: nextAccount } : {}),
+        ...(nextRate !== undefined ? { commission_rate: Number(nextRate) } : {}),
+        ...(nextRej !== undefined ? { rejection_reason: nextRej } : {}),
+        ...(nextNotes !== undefined ? { admin_notes: nextNotes } : {}),
         updated_at: new Date().toISOString(),
-      }).eq('id', creatorPatch[1]).select('*').single();
+      };
+      if (nextApproval === 'approved') {
+        patchFields.account_status = nextAccount || 'active';
+        patchFields.verified_email = true;
+        patchFields.invitation_status = 'accepted';
+      }
+
+      const { data: updated, error } = await service
+        .from('creators')
+        .update(patchFields)
+        .eq('id', creatorPatch[1])
+        .select('*')
+        .single();
       if (error) return jsonErr(req, 400, error.message);
 
       if (updated?.user_id) {
         if (updated.approval_status === 'approved' && updated.account_status === 'active') {
           await service.from('user_roles').upsert({ user_id: updated.user_id, role: 'creator', granted_by: ctx.userId }, { onConflict: 'user_id,role' });
-        } else if (updated.account_status === 'revoked' || updated.approval_status === 'rejected') {
+          try {
+            await service.from('user_notifications').insert({
+              user_id: updated.user_id,
+              title: 'Creator Application Approved!',
+              message: 'Welcome to Blendsy Creators! Admin has approved your profile — your Creator Workspace (D2C | Creator | B2B) is now unlocked.',
+              type: 'creator_approved',
+              destination: 'Creator Dashboard',
+              is_read: false,
+            });
+          } catch {
+            // Non-blocking notification
+          }
+        } else if (updated.account_status === 'revoked' || updated.account_status === 'suspended' || updated.approval_status === 'rejected') {
           await service.from('user_roles').delete().eq('user_id', updated.user_id).eq('role', 'creator');
+          if (updated.approval_status === 'rejected') {
+            try {
+              await service.from('user_notifications').insert({
+                user_id: updated.user_id,
+                title: 'Creator Application Update',
+                message: updated.rejection_reason
+                  ? `Your creator application was not approved: ${updated.rejection_reason}`
+                  : 'Your creator application was not approved at this time.',
+                type: 'creator_rejected',
+                destination: 'Home',
+                is_read: false,
+              });
+            } catch {
+              // Non-blocking notification
+            }
+          }
         }
       }
-      await recordAuditLog(service, { userId: ctx.userId, email: ctx.email }, 'creator.update', 'creator', creatorPatch[1], body, req);
+      await recordAuditLog(service, { userId: ctx.userId, email: ctx.email }, 'creator.update', 'creator', creatorPatch[1], patchFields, req);
       return jsonOk(req, { creator: updated });
     }
 

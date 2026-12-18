@@ -1021,14 +1021,15 @@ export function CreatorRegisterPage({ onSubmitCreator, goDashboard, setToast }) 
         <div className="success-icon">
           <Check size={32} />
         </div>
-        <span className="eyebrow">APPLICATION RECEIVED (DEMO)</span>
-        <h1>Welcome to Blend Creators!</h1>
+        <span className="eyebrow">APPLICATION SUBMITTED</span>
+        <h1>Sent to Admin for Approval</h1>
         <p>
-          Your creator profile is recorded with <b>Pending Approval (Demo)</b> status. You can
-          now open your Creator Dashboard to draft blends and submit them for moderation.
+          Thank you for applying to join Blend Creators! Your application has been sent to the
+          Blendsy Admin team with <b>Pending Approval</b> status. Once Admin approves your profile,
+          you will receive a notification and your <b>Creator Workspace</b> will unlock automatically.
         </p>
-        <button type="button" className="btn primary" onClick={goDashboard}>
-          Open Creator Dashboard
+        <button type="button" className="btn primary" onClick={onBack}>
+          Back to Home
         </button>
       </div>
     );

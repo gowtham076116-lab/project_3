@@ -15,10 +15,19 @@ export function getAllowedOrigins(): string[] {
   return list.length > 0 ? list : DEFAULT_ALLOWED;
 }
 
+function isOriginAllowed(origin: string, allowed: string[]): boolean {
+  if (!origin) return false;
+  if (allowed.includes(origin)) return true;
+  if (/^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/i.test(origin)) return true;
+  if (/^https:\/\/[a-z0-9-]+\.pages\.dev$/i.test(origin)) return true;
+  if (/^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.pages\.dev$/i.test(origin)) return true;
+  return false;
+}
+
 export function buildCorsHeaders(req: Request): Record<string, string> {
   const origin = req.headers.get('origin') || '';
   const allowed = getAllowedOrigins();
-  const matchedOrigin = allowed.includes(origin) ? origin : allowed[0];
+  const matchedOrigin = isOriginAllowed(origin, allowed) ? origin : allowed[0];
 
   return {
     'Access-Control-Allow-Origin': matchedOrigin,

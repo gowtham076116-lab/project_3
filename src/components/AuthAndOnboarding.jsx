@@ -317,7 +317,15 @@ export function AuthScreen({
         }
       }
 
-      if (!res.ok) throw new Error(data.error || 'Authentication failed.');
+      if (!res.ok) {
+        const isStaticProd = !isSupabaseConfigured() && typeof window !== 'undefined' && !/^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
+        throw new Error(
+          data.error ||
+            (isStaticProd
+              ? 'Supabase build variables (VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY) are not configured on this deployment.'
+              : 'Authentication failed.')
+        );
+      }
       triggerSheetsSync(tab === 'register' ? 'user_signup' : 'user_signin');
       if (data.accountType === 'admin') {
         onAuthenticated({

@@ -36,6 +36,7 @@ import {
 import './admin.css';
 import blendsyHeaderMark from '../assets/blendsy-header-mark.png?inline';
 import { adminFetch, inr } from './adminApi';
+import { SHOWCASE_ROLES } from '../components/AuthAndOnboarding';
 import { triggerSheetsSync } from '../services/sheetsSyncService';
 import {
   hydrateSupabaseSession,
@@ -162,10 +163,49 @@ function canAccessRoute(user, path) {
 
 function AdminLoginScreen({ onLoggedIn, initialMode = 'admin' }) {
   const [mode, setMode] = useState(initialMode);
+  const [showManualForm, setShowManualForm] = useState(false);
+  const [activeShowcaseId, setActiveShowcaseId] = useState('');
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+
+  const handleShowcaseCard = async (rc) => {
+    if (loading || activeShowcaseId) return;
+    setError('');
+    setActiveShowcaseId(rc.id);
+    setLoading(true);
+    try {
+      if (!isSupabaseConfigured() || !supabase) {
+        throw new Error('Supabase build variables are not configured.');
+      }
+      const { data: sbData, error: sbErr } = await supabase.auth.signInWithPassword({
+        email: rc.email,
+        password: rc.password,
+      });
+      if (sbErr || !sbData?.session) {
+        throw new Error(sbErr?.message || `Unable to sign in as ${rc.title}.`);
+      }
+      await logUserSheetEvent('USER_LOGIN', sbData.user.id);
+      try {
+        sessionStorage.setItem('blendsy_tab_verified', '1');
+      } catch {
+        // ignore
+      }
+      const hydrated = await hydrateSupabaseSession(sbData.session);
+      if (rc.id === 'admin') {
+        onLoggedIn(hydrated.admin || hydrated.user, 'admin');
+        return;
+      }
+      localStorage.setItem('blendsy-mode', rc.id === 'creator' ? 'CREATOR' : 'D2C');
+      window.location.assign(rc.targetPath);
+    } catch (err) {
+      setError(err?.message || 'Sign-in failed.');
+    } finally {
+      setActiveShowcaseId('');
+      setLoading(false);
+    }
+  };
 
   const switchMode = (next) => {
     setMode(next);
@@ -248,7 +288,86 @@ function AdminLoginScreen({ onLoggedIn, initialMode = 'admin' }) {
       <form className="admin-login-card" onSubmit={handleSubmit}>
         <div className="admin-login-brand">
           <img src="/products/blendsy-logo.png" alt="Blendsy" />
-          <span className="admin-badge-private">{mode === 'staff' ? 'Staff Portal' : 'Private Admin'}</span>
+          <span className="admin-badge-private">{showManualForm ? (mode === 'staff' ? 'Staff Portal' : 'Private Admin') : 'Default Login'}</span>
+        </div>
+
+        {!showManualForm ? (
+          <div>
+            <h1>Blendsy Default Login</h1>
+            <p>Select a workspace role below to enter Admin, Creator, or Customer portal instantly.</p>
+            {error && (
+              <div style={{ background: '#fdeae6', color: '#a62b1c', padding: '9px 12px', borderRadius: 8, fontSize: 12.5, marginBottom: 14 }}>
+                {error}
+              </div>
+            )}
+            <div style={{ display: 'grid', gap: 10, marginBottom: 14 }}>
+              {SHOWCASE_ROLES.map((rc) => {
+                const isBusy = activeShowcaseId === rc.id;
+                const IconComp = rc.Icon;
+                return (
+                  <button
+                    key={rc.id}
+                    type="button"
+                    disabled={loading}
+                    onClick={() => handleShowcaseCard(rc)}
+                    style={{
+                      width: '100%',
+                      textAlign: 'left',
+                      padding: '12px 14px',
+                      borderRadius: 11,
+                      border: isBusy ? '1.5px solid #9e331f' : '1px solid #e4d9c8',
+                      background: isBusy ? '#fdf4f2' : '#fcf9f4',
+                      cursor: loading ? 'wait' : 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 11,
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 36,
+                        height: 36,
+                        borderRadius: 9,
+                        background: rc.id === 'admin' ? '#2b1d14' : rc.id === 'creator' ? '#9e331f' : '#416b60',
+                        color: '#fff',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        flexShrink: 0,
+                      }}
+                    >
+                      <IconComp size={17} />
+                    </span>
+                    <div style={{ flex: 1 }}>
+                      <div style={{ fontWeight: 700, fontSize: 13.5, color: '#2b1d14' }}>
+                        {isBusy ? rc.loadingText : rc.title}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: '#735e50' }}>{rc.subtitle}</div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+            <div style={{ textAlign: 'center', paddingTop: 8, borderTop: '1px solid #efe6da' }}>
+              <button
+                type="button"
+                onClick={() => { setShowManualForm(true); setError(''); }}
+                style={{ background: 'none', border: 0, color: '#9e331f', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
+              >
+                Use email &amp; password instead (Archived)
+              </button>
+            </div>
+          </div>
+        ) : (
+        <>
+        <div style={{ textAlign: 'center', marginBottom: 10 }}>
+          <button
+            type="button"
+            onClick={() => { setShowManualForm(false); setError(''); }}
+            style={{ background: 'none', border: 0, color: '#9e331f', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
+          >
+            ← Back to Default Login cards
+          </button>
         </div>
 
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, background: '#f5efe6', padding: 4, borderRadius: 10, marginBottom: 16 }}>
@@ -326,6 +445,8 @@ function AdminLoginScreen({ onLoggedIn, initialMode = 'admin' }) {
         <button type="submit" className="admin-btn primary" style={{ width: '100%', minHeight: 42 }} disabled={loading}>
           <Lock size={15} /> {loading ? 'Verifying session...' : mode === 'staff' ? 'Sign in to Staff Workspace' : 'Sign in to Admin Portal'}
         </button>
+        </>
+        )}
       </form>
     </div>
   );

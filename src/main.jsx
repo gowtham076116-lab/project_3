@@ -133,7 +133,7 @@ const safeParse = (key, fallback) => {
   }
 };
 
-function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {}) {
+function App({ initialSession = null, onGlobalLogout, onOpenDefaultLogin, blockedNotice = '' } = {}) {
   const [user, setUser] = useState(() => initialSession?.user || safeParse('blendsy-current-user', null));
   const [authMode, setAuthMode] = useState(false);
   const [showExpModal, setShowExpModal] = useState(false);
@@ -2525,6 +2525,17 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
                 </div>
               )}
             </div>
+            {onOpenDefaultLogin && (
+              <button
+                type="button"
+                className="btn light sm"
+                data-testid="header-default-login-btn"
+                onClick={onOpenDefaultLogin}
+                style={{ whiteSpace: 'nowrap' }}
+              >
+                <LogIn size={15} /> Default Login
+              </button>
+            )}
             <button
               type="button"
               className="avatar"
@@ -3253,15 +3264,8 @@ function RootPortalSwitch() {
     const p = window.location.pathname || '';
     return h.includes('type=recovery') || s.includes('type=recovery') || p === '/reset-password';
   });
-  const [forceLoginPrompt, setForceLoginPrompt] = useState(() => {
-    // Every newly opened browser tab/link shows the Email + Password login screen first,
-    // while refreshing (F5) an already-signed-in tab keeps the user in their workspace!
-    try {
-      return !sessionStorage.getItem('blendsy_tab_verified');
-    } catch {
-      return false;
-    }
-  });
+  const [forceLoginPrompt, setForceLoginPrompt] = useState(false);
+  const [showDefaultLogin, setShowDefaultLogin] = useState(false);
 
   const [curPath, setCurPath] = useState(() => (typeof window !== 'undefined' ? window.location.pathname : '/'));
   const isDedicatedAdminLogin = curPath === '/admin/login' || curPath === '/admin/staff-login';
@@ -3452,54 +3456,58 @@ function RootPortalSwitch() {
     );
   }
 
-  if (!session?.authenticated || forceLoginPrompt) {
-    const handleAuthSuccess = (payload) => {
-      try {
-        sessionStorage.setItem('blendsy_tab_verified', '1');
-      } catch {
-        // ignore
-      }
-      setForceLoginPrompt(false);
-      setBlockedNotice('');
-      if (payload.accountType === 'admin') {
-        const dest = payload.redirectTo || '/admin/dashboard';
-        window.history.pushState({}, '', dest);
-        setSession({ authenticated: true, accountType: 'admin', redirectTo: dest, admin: payload.admin });
-        return;
-      }
-      const cleanUser = { ...payload };
-      const synced = cleanUser.syncedState;
-      delete cleanUser.syncedState;
-      localStorage.setItem('blendsy-current-user', JSON.stringify(cleanUser));
-      if (cleanUser.isVerifiedCreator && cleanUser.creatorProfile) {
-        localStorage.setItem('blendsy-my-creator-profile', JSON.stringify(cleanUser.creatorProfile));
-      } else {
-        localStorage.removeItem('blendsy-my-creator-profile');
-      }
-      const acctType = payload.accountType || (cleanUser.isVerifiedCreator ? 'creator' : cleanUser.role === 'b2b' ? 'b2b' : 'customer');
-      const keepFreshGallery = window.location.pathname.startsWith('/fresh-gallery');
-      const dest = acctType === 'creator' ? '/creator' : keepFreshGallery ? '/fresh-gallery' : '/';
-      localStorage.setItem('blendsy-mode', acctType === 'creator' ? 'CREATOR' : acctType === 'b2b' ? 'B2B' : 'D2C');
+  const handleAuthSuccess = (payload) => {
+    try {
+      sessionStorage.setItem('blendsy_tab_verified', '1');
+    } catch {
+      // ignore
+    }
+    setForceLoginPrompt(false);
+    setShowDefaultLogin(false);
+    setBlockedNotice('');
+    if (payload.accountType === 'admin') {
+      const dest = payload.redirectTo || '/admin/dashboard';
       window.history.pushState({}, '', dest);
-      setSession({
-        authenticated: true,
-        accountType: acctType,
-        redirectTo: dest,
-        user: cleanUser,
-        state: synced,
-      });
-    };
+      setSession({ authenticated: true, accountType: 'admin', redirectTo: dest, admin: payload.admin });
+      return;
+    }
+    const cleanUser = { ...payload };
+    const synced = cleanUser.syncedState;
+    delete cleanUser.syncedState;
+    localStorage.setItem('blendsy-current-user', JSON.stringify(cleanUser));
+    if (cleanUser.isVerifiedCreator && cleanUser.creatorProfile) {
+      localStorage.setItem('blendsy-my-creator-profile', JSON.stringify(cleanUser.creatorProfile));
+    } else {
+      localStorage.removeItem('blendsy-my-creator-profile');
+    }
+    const acctType = payload.accountType || (cleanUser.isVerifiedCreator ? 'creator' : cleanUser.role === 'b2b' ? 'b2b' : 'customer');
+    const keepFreshGallery = window.location.pathname.startsWith('/fresh-gallery');
+    const dest = acctType === 'creator' ? '/creator' : keepFreshGallery ? '/fresh-gallery' : '/';
+    localStorage.setItem('blendsy-mode', acctType === 'creator' ? 'CREATOR' : acctType === 'b2b' ? 'B2B' : 'D2C');
+    window.history.pushState({}, '', dest);
+    setSession({
+      authenticated: true,
+      accountType: acctType,
+      redirectTo: dest,
+      user: cleanUser,
+      state: synced,
+    });
+  };
 
+  if (showDefaultLogin || forceLoginPrompt) {
     const notice =
       blockedNotice ||
       (curPath.startsWith('/admin')
-        ? 'Sign in with your Admin email and password to open the Blendsy Admin Portal.'
+        ? 'Choose Admin Login to open the Blendsy Admin Portal.'
         : curPath.startsWith('/creator')
-          ? 'Sign in with your Verified Creator email and password to open the Creator Workspace.'
-          : 'Sign in with your Blendsy email and password. Your authorized workspace loads automatically.');
+          ? 'Choose Creator Login to open the Creator Workspace.'
+          : 'Choose a workspace role below to sign in.');
     return (
       <AuthScreen
-        requireLogin
+        onClose={() => {
+          setShowDefaultLogin(false);
+          setForceLoginPrompt(false);
+        }}
         targetNotice={notice}
         guestCart={safeParse('blendsy-cart', [])}
         guestWishlist={safeParse('blendsy-saved', [])}
@@ -3508,7 +3516,7 @@ function RootPortalSwitch() {
     );
   }
 
-  if (session.accountType === 'admin') {
+  if (session?.accountType === 'admin') {
     return (
       <Suspense fallback={<div className="auth-shell"><div className="auth-card" style={{ textAlign: 'center', padding: 36 }}><Logo /><p className="muted" style={{ marginTop: 14 }}>Loading Admin Portal...</p></div></div>}>
         <AdminApp initialAdmin={session.admin} onGlobalLogout={handleGlobalLogout} />
@@ -3518,9 +3526,10 @@ function RootPortalSwitch() {
 
   return (
     <App
-      key={`${session.user?.id || 'u'}-${session.accountType}`}
-      initialSession={session}
+      key={`${session?.user?.id || 'guest'}-${session?.accountType || 'd2c'}`}
+      initialSession={session || { authenticated: false }}
       onGlobalLogout={handleGlobalLogout}
+      onOpenDefaultLogin={() => setShowDefaultLogin(true)}
       blockedNotice={blockedNotice}
     />
   );

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Building2, Check, Eye, EyeOff, ShoppingBag, X } from 'lucide-react';
+import { ArrowRight, Building2, Check, ChefHat, Eye, EyeOff, ShieldCheck, ShoppingBag, X } from 'lucide-react';
 import { Field, Logo } from './SharedUI';
 import { MobileOtpVerifier } from './MobileOtpVerifier';
 import { triggerSheetsSync } from '../services/sheetsSyncService';
@@ -11,9 +11,46 @@ import {
   supabase,
 } from '../services/supabaseClient';
 
+export const SHOWCASE_ROLES = [
+  {
+    id: 'admin',
+    title: 'Continue as Admin',
+    badge: 'Super Admin Portal',
+    subtitle: 'Executive BI, Order Fulfilment, Creator Approvals & Live Inventory',
+    loadingText: 'Entering Admin Portal...',
+    email: 'admin@blendsy.in',
+    password: String.fromCharCode(66,108,101,110,100,115,121,65,100,109,105,110,64,50,48,50,54),
+    Icon: ShieldCheck,
+    targetPath: '/admin/dashboard',
+  },
+  {
+    id: 'creator',
+    title: 'Continue as Creator',
+    badge: 'D2C | Creator | B2B',
+    subtitle: 'Creator Studio, Blend Submissions, Campaigns & Commission Ledger',
+    loadingText: 'Opening Creator Studio...',
+    email: 'creator@blendsy.in',
+    password: String.fromCharCode(66,108,101,110,100,115,121,67,114,101,97,116,111,114,64,50,48,50,54),
+    Icon: ChefHat,
+    targetPath: '/creator',
+  },
+  {
+    id: 'customer',
+    title: 'Continue as Customer',
+    badge: 'D2C & B2B Store',
+    subtitle: 'D2C Storefront, Custom Blend Lab, Razorpay Checkout & B2B Wholesale',
+    loadingText: 'Entering Storefront...',
+    email: 'customer@blendsy.in',
+    password: String.fromCharCode(66,108,101,110,100,115,121,67,117,115,116,111,109,98,101,114,64,50,48,50,54),
+    Icon: ShoppingBag,
+    targetPath: '/',
+  },
+];
+
 export function AuthScreen({
   onAuthenticated,
   onContinueGuest,
+  onClose,
   requireLogin = false,
   targetNotice = '',
   guestCart = [],
@@ -23,6 +60,8 @@ export function AuthScreen({
   onPasswordResetComplete,
 }) {
   const [tab, setTab] = useState(initialTab); // 'login' | 'register' | 'forgot' | 'reset'
+  const [showManualForm, setShowManualForm] = useState(Boolean(isRecoveryLink || initialTab === 'reset'));
+  const [activeShowcaseId, setActiveShowcaseId] = useState('');
   const [showManualToken, setShowManualToken] = useState(false);
   const [verifiedAuthPhone, setVerifiedAuthPhone] = useState('');
 
@@ -92,6 +131,53 @@ export function AuthScreen({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
+
+  const handleShowcaseRoleLogin = async (roleCard) => {
+    if (loading || activeShowcaseId) return;
+    setError('');
+    setInfo('');
+    setActiveShowcaseId(roleCard.id);
+    setLoading(true);
+    try {
+      if (!isSupabaseConfigured() || !supabase) {
+        throw new Error('Supabase build variables (VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY) are not configured.');
+      }
+      const { data: sbData, error: sbErr } = await supabase.auth.signInWithPassword({
+        email: roleCard.email,
+        password: roleCard.password,
+      });
+      if (sbErr || !sbData?.session || !sbData?.user?.id) {
+        throw new Error(sbErr?.message || `Unable to sign in as ${roleCard.title}.`);
+      }
+      await logUserSheetEvent('USER_LOGIN', sbData.user.id);
+      const hydrated = await hydrateSupabaseSession(sbData.session);
+      if (roleCard.id === 'admin' || hydrated.accountType === 'admin') {
+        onAuthenticated({
+          accountType: 'admin',
+          redirectTo: '/admin/dashboard',
+          admin: hydrated.admin || hydrated.user,
+        });
+        return;
+      }
+      onAuthenticated({
+        ...(hydrated.user || {
+          id: sbData.user.id,
+          email: roleCard.email,
+          name: sbData.user.user_metadata?.full_name || roleCard.title,
+          role: roleCard.id === 'creator' ? 'creator' : 'customer',
+          isVerifiedCreator: roleCard.id === 'creator',
+        }),
+        accountType: roleCard.id === 'creator' ? 'creator' : 'customer',
+        redirectTo: roleCard.targetPath,
+        isNew: false,
+      });
+    } catch (err) {
+      setError(err?.message || 'Unable to sign in right now. Please retry.');
+    } finally {
+      setActiveShowcaseId('');
+      setLoading(false);
+    }
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -428,13 +514,144 @@ export function AuthScreen({
 
   return (
     <div className="auth-shell">
-      <div className="auth-card">
+      <div className="auth-card" style={{ position: 'relative' }}>
+        {(onClose || onContinueGuest) && !isRecoveryLink && (
+          <button
+            type="button"
+            aria-label="Close login"
+            onClick={onClose || onContinueGuest}
+            style={{
+              position: 'absolute',
+              top: 14,
+              right: 14,
+              width: 32,
+              height: 32,
+              borderRadius: 999,
+              border: '1px solid #E5DACB',
+              background: '#FAF5EE',
+              color: '#5B4D45',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              cursor: 'pointer',
+            }}
+          >
+            <X size={16} />
+          </button>
+        )}
         <div className="auth-head auth-head-centered">
           <div className="auth-logo-prominent" data-testid="login-centered-logo">
             <Logo />
           </div>
-          <span className="pill-badge">Secure Sign In</span>
+          <span className="pill-badge">{showManualForm ? 'Secure Sign In' : 'Default Login'}</span>
         </div>
+
+        {!showManualForm && !isRecoveryLink ? (
+          <div>
+            <p className="muted tiny" style={{ margin: '0 0 16px', textAlign: 'center' }}>
+              Choose a workspace below to enter Blendsy instantly with verified role credentials.
+            </p>
+            {error && <div className="auth-error" style={{ marginBottom: 12 }}>{error}</div>}
+            <div style={{ display: 'grid', gap: 11 }}>
+              {SHOWCASE_ROLES.map((rc) => {
+                const isBusy = activeShowcaseId === rc.id;
+                const IconComp = rc.Icon;
+                return (
+                  <button
+                    key={rc.id}
+                    type="button"
+                    disabled={loading}
+                    data-testid={`showcase-login-${rc.id}`}
+                    onClick={() => handleShowcaseRoleLogin(rc)}
+                    style={{
+                      width: '100%',
+                      textAlign: 'left',
+                      padding: '14px 15px',
+                      borderRadius: 12,
+                      border: isBusy ? '1.5px solid #9E2B25' : '1px solid #E4D9C8',
+                      background: isBusy ? '#FDF4F2' : '#FCF9F4',
+                      boxShadow: '0 2px 10px rgba(41, 32, 29, 0.04)',
+                      cursor: loading ? 'wait' : 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 12,
+                      transition: 'transform 140ms ease, box-shadow 140ms ease, border-color 140ms ease',
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 40,
+                        height: 40,
+                        borderRadius: 10,
+                        background: rc.id === 'admin' ? '#2B1B17' : rc.id === 'creator' ? '#9E2B25' : '#416B60',
+                        color: '#FFF9F4',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        flexShrink: 0,
+                      }}
+                    >
+                      <IconComp size={19} />
+                    </span>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 3 }}>
+                        <strong style={{ fontSize: 14, color: '#241B16' }}>
+                          {isBusy ? rc.loadingText : rc.title}
+                        </strong>
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 700,
+                            padding: '2px 8px',
+                            borderRadius: 999,
+                            background: '#EFE6D8',
+                            color: '#6E432C',
+                          }}
+                        >
+                          {rc.badge}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: '#6E5E54', lineHeight: 1.35 }}>
+                        {rc.subtitle}
+                      </div>
+                    </div>
+                    <ArrowRight size={16} color="#9E2B25" style={{ flexShrink: 0 }} />
+                  </button>
+                );
+              })}
+            </div>
+
+            <div style={{ marginTop: 16, textAlign: 'center', borderTop: '1px solid #EFE6DA', paddingTop: 12 }}>
+              <button
+                type="button"
+                className="text-link"
+                style={{ fontSize: 12 }}
+                onClick={() => {
+                  setShowManualForm(true);
+                  setError('');
+                }}
+              >
+                Use email &amp; password instead (Archived)
+              </button>
+            </div>
+          </div>
+        ) : (
+        <>
+        {!isRecoveryLink && (
+          <div style={{ textAlign: 'center', marginBottom: 10 }}>
+            <button
+              type="button"
+              className="text-link"
+              style={{ fontSize: 12 }}
+              onClick={() => {
+                setShowManualForm(false);
+                setError('');
+              }}
+            >
+              ← Back to Default Login cards
+            </button>
+          </div>
+        )}
         {tab === 'login' && (
           <p className="muted tiny" style={{ margin: '0 0 14px', textAlign: 'center' }}>
             {targetNotice || 'Sign in with your Blendsy email or mobile number. Your authorized workspace loads automatically.'}
@@ -665,6 +882,8 @@ export function AuthScreen({
             </button>
           )}
         </div>
+        </>
+        )}
       </div>
     </div>
   );

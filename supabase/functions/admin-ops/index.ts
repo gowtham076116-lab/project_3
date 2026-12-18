@@ -1358,7 +1358,7 @@ Deno.serve(async (req: Request) => {
         department: String(body.department || 'Operations'),
         designation: String(body.designation || 'Executive'),
         staff_role_id: roleId ? Number(roleId) : null,
-        custom_permissions: ctx.isSuperAdmin && customPerms ? customPerms : {},
+        custom_permissions: (ctx.isSuperAdmin || hasStaffPermission(ctx, 'staff_management', 'create')) && customPerms ? customPerms : {},
       });
 
       await service.from('user_roles').upsert({ user_id: uid, role: 'staff', granted_by: ctx.userId }, { onConflict: 'user_id,role' });
@@ -1466,7 +1466,7 @@ Deno.serve(async (req: Request) => {
       if ((body.employee_id ?? body.employeeId) !== undefined) updates.employee_id = String(body.employee_id ?? body.employeeId);
       if ((body.role_id ?? body.roleId) !== undefined) updates.staff_role_id = (body.role_id ?? body.roleId) ? Number(body.role_id ?? body.roleId) : null;
       if (typeof body.active === 'boolean') updates.status = body.active ? 'active' : 'suspended';
-      if (ctx.isSuperAdmin && (body.custom_permissions ?? body.permissions) !== undefined) {
+      if ((ctx.isSuperAdmin || hasStaffPermission(ctx, 'staff_management', 'edit')) && (body.custom_permissions ?? body.permissions) !== undefined) {
         updates.custom_permissions = body.custom_permissions ?? body.permissions;
       }
       const { data, error } = await service.from('profiles').update(updates).eq('id', targetId).select('*, staff_roles(id, name, permissions)').single();

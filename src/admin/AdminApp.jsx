@@ -904,7 +904,21 @@ export function AdminApp({ onGlobalLogout, initialAdmin = null } = {}) {
               {route === '/admin/support' && <AdminSupport setToast={setToast} />}
               {route === '/admin/offers' && <AdminOffers setToast={setToast} />}
               {route === '/admin/staff' && (
-                <AdminStaffManagement toast={setToast} currentAdmin={admin} />
+                <AdminStaffManagement
+                  toast={setToast}
+                  currentAdmin={admin}
+                  onRefreshAdmin={async () => {
+                    if (isSupabaseConfigured() && supabase) {
+                      const { data: sessData } = await supabase.auth.getSession();
+                      if (sessData?.session) {
+                        const hydrated = await hydrateSupabaseSession(sessData.session);
+                        if (hydrated.authenticated && (hydrated.admin || hydrated.user)) {
+                          setAdmin(hydrated.admin || hydrated.user);
+                        }
+                      }
+                    }
+                  }}
+                />
               )}
               {(route === '/admin/settings' || route === '/admin/logs') && (
                 <AdminSettings admin={admin} setToast={setToast} viewMode={route === '/admin/logs' ? 'logs' : 'settings'} />

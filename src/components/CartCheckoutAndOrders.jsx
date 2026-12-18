@@ -28,6 +28,7 @@ import { getInvoiceSignedUrl } from '../services/storageService';
 import { triggerSheetsSync } from '../services/sheetsSyncService';
 import { invokeEdgeFunction, isSupabaseConfigured } from '../services/supabaseClient';
 import { AnimatedIcon, Empty, Field, PageIntro, ProductArt } from './SharedUI';
+import { MobileOtpVerifier } from './MobileOtpVerifier';
 
 export const TRACKING_STAGES = [
   'Order Placed',
@@ -57,6 +58,730 @@ const RETURN_REASONS = [
 ];
 
 const ENABLE_DEV_SIMULATION = import.meta.env.VITE_ENABLE_DEV_SIMULATION === 'true';
+
+const RZP_DEMO_BANKS = [
+  { id: 'HDFC', name: 'HDFC Bank', code: 'HDFC' },
+  { id: 'ICICI', name: 'ICICI Bank', code: 'ICIC' },
+  { id: 'SBI', name: 'SBI', code: 'SBIN' },
+  { id: 'AXIS', name: 'Axis Bank', code: 'UTIB' },
+  { id: 'KOTAK', name: 'Kotak Mahindra Bank', code: 'KKBK' },
+];
+
+const RZP_DEMO_WALLETS = [
+  { id: 'phonepe', name: 'PhonePe', tag: 'Instant UPI & Wallet' },
+  { id: 'paytm', name: 'Paytm', tag: 'Paytm Balance & Postpaid' },
+  { id: 'amazonpay', name: 'Amazon Pay', tag: 'Amazon Pay Balance' },
+  { id: 'mobikwik', name: 'Mobikwik', tag: 'SuperCash & Wallet' },
+];
+
+function formatCardNumberInput(raw) {
+  const digits = String(raw || '').replace(/\D/g, '').slice(0, 16);
+  return digits.replace(/(\d{4})(?=\d)/g, '$1 ');
+}
+
+function formatCardExpiryInput(raw) {
+  const digits = String(raw || '').replace(/\D/g, '').slice(0, 4);
+  if (digits.length <= 2) return digits;
+  return `${digits.slice(0, 2)}/${digits.slice(2)}`;
+}
+
+function generateDemoPaymentId() {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let suffix = '';
+  for (let i = 0; i < 14; i += 1) {
+    suffix += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return `pay_demo_${suffix}`;
+}
+
+function RazorpayShowcaseModal({ session, onSuccess, onFailure, onCancel }) {
+  const initialTab = ['upi', 'card', 'netbanking', 'wallet'].includes(session?.preferredMethod)
+    ? session.preferredMethod
+    : 'upi';
+
+  const [activeTab, setActiveTab] = useState(initialTab);
+  const [upiId, setUpiId] = useState('customer@okicici');
+  const [cardNumber, setCardNumber] = useState('');
+  const [cardExpiry, setCardExpiry] = useState('');
+  const [cardCvv, setCardCvv] = useState('');
+  const [cardHolder, setCardHolder] = useState(session?.customerName || '');
+  const [selectedBank, setSelectedBank] = useState('HDFC Bank');
+  const [selectedWallet, setSelectedWallet] = useState('PhonePe');
+  const [processing, setProcessing] = useState(false);
+  const [processingMsg, setProcessingMsg] = useState('');
+  const [formError, setFormError] = useState('');
+
+  if (!session) return null;
+
+  const amountLabel = money(session.total || 0);
+
+  const validateAndGetLabel = () => {
+    setFormError('');
+    if (activeTab === 'upi') {
+      const cleaned = upiId.trim();
+      if (!/^[a-zA-Z0-9._-]{2,}@[a-zA-Z]{2,}$/.test(cleaned)) {
+        setFormError('Enter a valid UPI ID (e.g., customer@okicici).');
+        return null;
+      }
+      return { method: 'upi', label: `Razorpay - UPI (${cleaned})` };
+    }
+    if (activeTab === 'card') {
+      const digits = cardNumber.replace(/\D/g, '');
+      if (digits.length < 13 || digits.length > 16) {
+        setFormError('Enter a valid 16-digit card number.');
+        return null;
+      }
+      if (!/^(0[1-9]|1[0-2])\/\d{2}$/.test(cardExpiry.trim())) {
+        setFormError('Enter a valid expiry date in MM/YY format.');
+        return null;
+      }
+      if (!/^\d{3,4}$/.test(cardCvv.trim())) {
+        setFormError('Enter a valid 3 or 4 digit CVV.');
+        return null;
+      }
+      if (cardHolder.trim().length < 2) {
+        setFormError('Enter the cardholder name.');
+        return null;
+      }
+      return { method: 'card', label: `Razorpay - Card (•••• ${digits.slice(-4)})` };
+    }
+    if (activeTab === 'netbanking') {
+      return { method: 'netbanking', label: `Razorpay - NetBanking (${selectedBank})` };
+    }
+    return { method: 'wallet', label: `Razorpay - Wallet (${selectedWallet})` };
+  };
+
+  const handlePay = async (e) => {
+    e?.preventDefault?.();
+    if (processing) return;
+    const validated = validateAndGetLabel();
+    if (!validated) return;
+
+    setProcessing(true);
+    setProcessingMsg('Contacting Razorpay Test Gateway & verifying payment...');
+    try {
+      await new Promise((r) => window.setTimeout(r, 1200));
+      const paymentId = generateDemoPaymentId();
+      const verifyRes = await invokeEdgeFunction('checkout-order/verify-payment', {
+        method: 'POST',
+        body: {
+          razorpay_order_id: session.razorpayOrderId,
+          razorpay_payment_id: paymentId,
+          razorpay_signature: 'demo_gateway_verified',
+          method: validated.method,
+          payment_method: validated.label,
+        },
+      });
+      triggerSheetsSync('order_payment_verified');
+      onSuccess?.({
+        ...verifyRes,
+        razorpay_payment_id: paymentId,
+        paymentMethodLabel: validated.label,
+      });
+    } catch (err) {
+      setProcessing(false);
+      setProcessingMsg('');
+      setFormError(err?.message || 'Payment verification failed. Please retry.');
+    }
+  };
+
+  const handleSimulateFailure = async () => {
+    if (processing) return;
+    setProcessing(true);
+    setProcessingMsg('Simulating gateway decline & releasing stock reservation...');
+    try {
+      await invokeEdgeFunction('checkout-order/release-payment', {
+        method: 'POST',
+        body: {
+          orderId: session.orderId,
+          failed: true,
+          reason: 'Simulated payment failure in Razorpay Test Gateway',
+        },
+      });
+      triggerSheetsSync('order_payment_failed');
+    } catch {
+      // best effort
+    } finally {
+      setProcessing(false);
+      setProcessingMsg('');
+      onFailure?.('Payment declined by bank (simulated). Stock reservation released — you can retry anytime.');
+    }
+  };
+
+  const handleCloseCancel = async () => {
+    if (processing) return;
+    setProcessing(true);
+    setProcessingMsg('Cancelling payment & releasing reservation...');
+    try {
+      await invokeEdgeFunction('checkout-order/release-payment', {
+        method: 'POST',
+        body: {
+          orderId: session.orderId,
+          failed: false,
+          reason: 'Customer closed Razorpay checkout modal',
+        },
+      });
+      triggerSheetsSync('order_payment_cancelled');
+    } catch {
+      // best effort
+    } finally {
+      setProcessing(false);
+      setProcessingMsg('');
+      onCancel?.('Payment cancelled. Your cart items are still saved so you can retry.');
+    }
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Razorpay Checkout Gateway"
+      data-testid="razorpay-showcase-modal"
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 9999,
+        background: 'rgba(18, 12, 10, 0.68)',
+        backdropFilter: 'blur(4px)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: 16,
+      }}
+    >
+      <div
+        style={{
+          width: '100%',
+          maxWidth: 460,
+          background: '#FFFFFF',
+          borderRadius: 14,
+          overflow: 'hidden',
+          boxShadow: '0 24px 64px rgba(0, 0, 0, 0.35)',
+          color: '#1F1B18',
+          fontFamily: 'inherit',
+        }}
+      >
+        {/* Merchant Header */}
+        <div
+          style={{
+            background: 'linear-gradient(135deg, #2B1B17 0%, #5B231A 60%, #9E2B25 100%)',
+            color: '#FFF9F4',
+            padding: '18px 20px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'flex-start',
+            gap: 12,
+          }}
+        >
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+              <span
+                style={{
+                  width: 28,
+                  height: 28,
+                  borderRadius: 7,
+                  background: 'rgba(255,255,255,0.18)',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  fontWeight: 800,
+                  fontSize: 15,
+                }}
+              >
+                B
+              </span>
+              <strong style={{ fontSize: 16, letterSpacing: '0.01em' }}>Blendsy</strong>
+              <span
+                style={{
+                  fontSize: 10.5,
+                  fontWeight: 600,
+                  padding: '2px 8px',
+                  borderRadius: 999,
+                  background: 'rgba(255, 224, 150, 0.22)',
+                  color: '#FFE6A8',
+                  border: '1px solid rgba(255, 224, 150, 0.35)',
+                }}
+              >
+                Razorpay Test / Demo Gateway
+              </span>
+            </div>
+            <div style={{ fontSize: 12, opacity: 0.85 }}>
+              Order #{session.orderId}
+            </div>
+          </div>
+
+          <div style={{ textAlign: 'right' }}>
+            <button
+              type="button"
+              onClick={handleCloseCancel}
+              disabled={processing}
+              aria-label="Close payment gateway"
+              data-testid="rzp-demo-close-btn"
+              style={{
+                background: 'rgba(255,255,255,0.14)',
+                border: 'none',
+                color: '#FFF',
+                width: 28,
+                height: 28,
+                borderRadius: 999,
+                cursor: processing ? 'not-allowed' : 'pointer',
+                fontSize: 16,
+                lineHeight: 1,
+                marginBottom: 4,
+              }}
+            >
+              ×
+            </button>
+            <div style={{ fontSize: 20, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>
+              {amountLabel}
+            </div>
+          </div>
+        </div>
+
+        {/* Method Tabs */}
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(4, 1fr)',
+            borderBottom: '1px solid #ECE6DF',
+            background: '#FAF7F3',
+          }}
+        >
+          {[
+            ['upi', 'UPI'],
+            ['card', 'Card'],
+            ['netbanking', 'NetBanking'],
+            ['wallet', 'Wallets'],
+          ].map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              disabled={processing}
+              data-testid={`rzp-tab-${id}`}
+              onClick={() => {
+                setActiveTab(id);
+                setFormError('');
+              }}
+              style={{
+                padding: '11px 6px',
+                border: 'none',
+                borderBottom: activeTab === id ? '2.5px solid #9E2B25' : '2.5px solid transparent',
+                background: activeTab === id ? '#FFFFFF' : 'transparent',
+                color: activeTab === id ? '#9E2B25' : '#6A5D54',
+                fontWeight: activeTab === id ? 700 : 500,
+                fontSize: 12.5,
+                cursor: processing ? 'not-allowed' : 'pointer',
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {/* Body */}
+        <div style={{ padding: '18px 20px 20px' }}>
+          {processing ? (
+            <div style={{ textAlign: 'center', padding: '28px 12px' }} data-testid="rzp-demo-processing">
+              <div
+                style={{
+                  width: 42,
+                  height: 42,
+                  borderRadius: '50%',
+                  border: '3px solid #F0E4DC',
+                  borderTopColor: '#9E2B25',
+                  margin: '0 auto 14px',
+                  animation: 'spin 0.8s linear infinite',
+                }}
+              />
+              <div style={{ fontWeight: 700, fontSize: 15, marginBottom: 6 }}>
+                Processing Payment…
+              </div>
+              <div style={{ fontSize: 12.5, color: '#6A5D54' }}>{processingMsg}</div>
+            </div>
+          ) : (
+            <form onSubmit={handlePay}>
+              {formError && (
+                <div
+                  data-testid="rzp-demo-error"
+                  style={{
+                    background: '#FDF2F2',
+                    border: '1px solid #F5C2C0',
+                    color: '#9E2B25',
+                    borderRadius: 8,
+                    padding: '9px 12px',
+                    fontSize: 12.5,
+                    marginBottom: 14,
+                  }}
+                >
+                  {formError}
+                </div>
+              )}
+
+              {activeTab === 'upi' && (
+                <div>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 14,
+                      padding: 12,
+                      borderRadius: 10,
+                      border: '1px solid #E8DFD7',
+                      background: '#FCF9F6',
+                      marginBottom: 14,
+                    }}
+                  >
+                    {/* Simulated scannable UPI QR */}
+                    <svg
+                      width="76"
+                      height="76"
+                      viewBox="0 0 76 76"
+                      aria-label="Simulated UPI QR Code"
+                      style={{
+                        flexShrink: 0,
+                        background: '#FFF',
+                        borderRadius: 6,
+                        padding: 4,
+                        border: '1px solid #E2D9D0',
+                      }}
+                    >
+                      <rect x="4" y="4" width="20" height="20" fill="#1F1B18" />
+                      <rect x="8" y="8" width="12" height="12" fill="#FFF" />
+                      <rect x="11" y="11" width="6" height="6" fill="#1F1B18" />
+                      <rect x="52" y="4" width="20" height="20" fill="#1F1B18" />
+                      <rect x="56" y="8" width="12" height="12" fill="#FFF" />
+                      <rect x="59" y="11" width="6" height="6" fill="#1F1B18" />
+                      <rect x="4" y="52" width="20" height="20" fill="#1F1B18" />
+                      <rect x="8" y="56" width="12" height="12" fill="#FFF" />
+                      <rect x="11" y="59" width="6" height="6" fill="#1F1B18" />
+                      <rect x="30" y="6" width="5" height="5" fill="#1F1B18" />
+                      <rect x="38" y="12" width="6" height="6" fill="#1F1B18" />
+                      <rect x="28" y="24" width="8" height="6" fill="#1F1B18" />
+                      <rect x="40" y="28" width="6" height="8" fill="#1F1B18" />
+                      <rect x="52" y="32" width="10" height="5" fill="#1F1B18" />
+                      <rect x="6" y="32" width="12" height="6" fill="#1F1B18" />
+                      <rect x="24" y="40" width="10" height="6" fill="#1F1B18" />
+                      <rect x="44" y="44" width="8" height="8" fill="#1F1B18" />
+                      <rect x="30" y="56" width="6" height="10" fill="#1F1B18" />
+                      <rect x="42" y="60" width="10" height="6" fill="#1F1B18" />
+                      <rect x="58" y="52" width="12" height="6" fill="#1F1B18" />
+                      <rect x="58" y="62" width="8" height="8" fill="#1F1B18" />
+                    </svg>
+                    <div style={{ fontSize: 12, lineHeight: 1.45 }}>
+                      <div style={{ fontWeight: 700, color: '#1F1B18', marginBottom: 3 }}>
+                        Scan QR or Pay via UPI ID
+                      </div>
+                      <div style={{ color: '#6A5D54' }}>
+                        Supports GPay, PhonePe, Paytm &amp; BHIM UPI.
+                      </div>
+                    </div>
+                  </div>
+
+                  <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 5 }}>
+                    UPI ID / VPA
+                  </label>
+                  <input
+                    type="text"
+                    value={upiId}
+                    onChange={(e) => setUpiId(e.target.value)}
+                    placeholder="customer@okicici"
+                    data-testid="rzp-upi-input"
+                    style={{
+                      width: '100%',
+                      padding: '10px 12px',
+                      borderRadius: 8,
+                      border: '1px solid #D6CBC2',
+                      fontSize: 14,
+                      marginBottom: 14,
+                      boxSizing: 'border-box',
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    data-testid="rzp-demo-pay-btn"
+                    style={{
+                      width: '100%',
+                      padding: '12px 16px',
+                      borderRadius: 8,
+                      border: 'none',
+                      background: '#9E2B25',
+                      color: '#FFF',
+                      fontWeight: 700,
+                      fontSize: 14,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Verify &amp; Pay {amountLabel}
+                  </button>
+                </div>
+              )}
+
+              {activeTab === 'card' && (
+                <div>
+                  <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 5 }}>
+                    Card Number
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={cardNumber}
+                    onChange={(e) => setCardNumber(formatCardNumberInput(e.target.value))}
+                    placeholder="4111 1111 1111 1111"
+                    data-testid="rzp-card-number"
+                    style={{
+                      width: '100%',
+                      padding: '10px 12px',
+                      borderRadius: 8,
+                      border: '1px solid #D6CBC2',
+                      fontSize: 14,
+                      marginBottom: 10,
+                      boxSizing: 'border-box',
+                    }}
+                  />
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 10 }}>
+                    <div>
+                      <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 5 }}>
+                        Expiry (MM/YY)
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={cardExpiry}
+                        onChange={(e) => setCardExpiry(formatCardExpiryInput(e.target.value))}
+                        placeholder="12/29"
+                        data-testid="rzp-card-expiry"
+                        style={{
+                          width: '100%',
+                          padding: '10px 12px',
+                          borderRadius: 8,
+                          border: '1px solid #D6CBC2',
+                          fontSize: 14,
+                          boxSizing: 'border-box',
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 5 }}>
+                        CVV
+                      </label>
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        maxLength={4}
+                        value={cardCvv}
+                        onChange={(e) => setCardCvv(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                        placeholder="123"
+                        data-testid="rzp-card-cvv"
+                        style={{
+                          width: '100%',
+                          padding: '10px 12px',
+                          borderRadius: 8,
+                          border: '1px solid #D6CBC2',
+                          fontSize: 14,
+                          boxSizing: 'border-box',
+                        }}
+                      />
+                    </div>
+                  </div>
+                  <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 5 }}>
+                    Cardholder Name
+                  </label>
+                  <input
+                    type="text"
+                    value={cardHolder}
+                    onChange={(e) => setCardHolder(e.target.value)}
+                    placeholder="Name on card"
+                    data-testid="rzp-card-holder"
+                    style={{
+                      width: '100%',
+                      padding: '10px 12px',
+                      borderRadius: 8,
+                      border: '1px solid #D6CBC2',
+                      fontSize: 14,
+                      marginBottom: 14,
+                      boxSizing: 'border-box',
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    data-testid="rzp-demo-pay-btn"
+                    style={{
+                      width: '100%',
+                      padding: '12px 16px',
+                      borderRadius: 8,
+                      border: 'none',
+                      background: '#9E2B25',
+                      color: '#FFF',
+                      fontWeight: 700,
+                      fontSize: 14,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Pay {amountLabel}
+                  </button>
+                </div>
+              )}
+
+              {activeTab === 'netbanking' && (
+                <div>
+                  <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>
+                    Select Your Bank
+                  </div>
+                  <div style={{ display: 'grid', gap: 8, marginBottom: 14 }}>
+                    {RZP_DEMO_BANKS.map((bank) => (
+                      <button
+                        key={bank.id}
+                        type="button"
+                        data-testid={`rzp-bank-${bank.id.toLowerCase()}`}
+                        onClick={() => setSelectedBank(bank.name)}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          padding: '10px 12px',
+                          borderRadius: 8,
+                          border: selectedBank === bank.name ? '1.5px solid #9E2B25' : '1px solid #E2D9D0',
+                          background: selectedBank === bank.name ? '#FDF5F4' : '#FFF',
+                          color: '#1F1B18',
+                          cursor: 'pointer',
+                          fontSize: 13.5,
+                          fontWeight: selectedBank === bank.name ? 700 : 500,
+                        }}
+                      >
+                        <span>{bank.name}</span>
+                        <span style={{ fontSize: 11, color: '#7A6C63' }}>{bank.code}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="submit"
+                    data-testid="rzp-demo-pay-btn"
+                    style={{
+                      width: '100%',
+                      padding: '12px 16px',
+                      borderRadius: 8,
+                      border: 'none',
+                      background: '#9E2B25',
+                      color: '#FFF',
+                      fontWeight: 700,
+                      fontSize: 14,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Pay via NetBanking ({amountLabel})
+                  </button>
+                </div>
+              )}
+
+              {activeTab === 'wallet' && (
+                <div>
+                  <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>
+                    Select Wallet
+                  </div>
+                  <div style={{ display: 'grid', gap: 8, marginBottom: 14 }}>
+                    {RZP_DEMO_WALLETS.map((w) => (
+                      <button
+                        key={w.id}
+                        type="button"
+                        data-testid={`rzp-wallet-${w.id}`}
+                        onClick={() => setSelectedWallet(w.name)}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          padding: '10px 12px',
+                          borderRadius: 8,
+                          border: selectedWallet === w.name ? '1.5px solid #9E2B25' : '1px solid #E2D9D0',
+                          background: selectedWallet === w.name ? '#FDF5F4' : '#FFF',
+                          color: '#1F1B18',
+                          cursor: 'pointer',
+                          fontSize: 13.5,
+                          fontWeight: selectedWallet === w.name ? 700 : 500,
+                        }}
+                      >
+                        <span>{w.name}</span>
+                        <span style={{ fontSize: 11, color: '#7A6C63' }}>{w.tag}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="submit"
+                    data-testid="rzp-demo-pay-btn"
+                    style={{
+                      width: '100%',
+                      padding: '12px 16px',
+                      borderRadius: 8,
+                      border: 'none',
+                      background: '#9E2B25',
+                      color: '#FFF',
+                      fontWeight: 700,
+                      fontSize: 14,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Pay via Wallet ({amountLabel})
+                  </button>
+                </div>
+              )}
+
+              {/* Footer Actions: Simulate Failure / Cancel */}
+              <div
+                style={{
+                  marginTop: 14,
+                  paddingTop: 12,
+                  borderTop: '1px solid #ECE6DF',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span style={{ fontSize: 11, color: '#7A6C63', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <ShieldCheck size={13} /> Secured by Razorpay Flow
+                </span>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    data-testid="rzp-demo-fail-btn"
+                    onClick={handleSimulateFailure}
+                    style={{
+                      background: 'transparent',
+                      border: '1px solid #E2C6C4',
+                      color: '#9E2B25',
+                      borderRadius: 6,
+                      padding: '5px 10px',
+                      fontSize: 11.5,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Simulate Payment Failure
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="rzp-demo-cancel-btn"
+                    onClick={handleCloseCancel}
+                    style={{
+                      background: 'transparent',
+                      border: '1px solid #D6CBC2',
+                      color: '#5A4E46',
+                      borderRadius: 6,
+                      padding: '5px 10px',
+                      fontSize: 11.5,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function isGibberishText(raw) {
   const s = String(raw || '').trim();
@@ -121,6 +846,8 @@ export function CartAndCheckout({
   moveToWishlist,
   go,
   onSubmitOrder,
+  onPaymentVerified,
+  onPaymentCancelled,
   setToast,
 }) {
   const [coupon, setCoupon] = useState('');
@@ -132,6 +859,10 @@ export function CartAndCheckout({
   const [submitting, setSubmitting] = useState(false);
   const [lastOrder, setLastOrder] = useState(null);
   const [lastOrderSnapshot, setLastOrderSnapshot] = useState(null);
+  const [demoGatewaySession, setDemoGatewaySession] = useState(null);
+  const [verifiedDeliveryPhone, setVerifiedDeliveryPhone] = useState(() =>
+    profile?.phoneVerified && profile?.phone ? String(profile.phone).replace(/\D/g, '').slice(-10) : ''
+  );
   const submittingRef = useRef(false);
   const submittedOrderRef = useRef(false);
 
@@ -449,6 +1180,23 @@ export function CartAndCheckout({
         if (!order || order.error) {
           throw new Error(order?.error || 'Could not place order.');
         }
+
+        // Client Showcase Mode: open interactive Razorpay Checkout modal when live key is not yet configured
+        if (order.demoGateway && order.razorpayOrderId) {
+          setStep(2);
+          setPayOutcome('idle');
+          setDemoGatewaySession({
+            orderId: order.id,
+            razorpayOrderId: order.razorpayOrderId,
+            total: Number(order.total ?? finalPayable),
+            preferredMethod: preferredMethod || 'upi',
+            customerName: form.name || profile?.name || '',
+            order,
+            snapshot: { ...snapshot, paymentMethod: maskedMethod },
+          });
+          return;
+        }
+
         submittedOrderRef.current = true;
         triggerSheetsSync('order_placed');
         setLastOrder(order);
@@ -885,18 +1633,32 @@ export function CartAndCheckout({
                       }}
                       error={errors.name}
                     />
-                    <Field
-                      label="Phone number *"
-                      type="tel"
-                      placeholder="10-digit mobile number"
-                      value={form.phone}
-                      onChange={(v) => {
-                        const digits = String(v || '').replace(/\D/g, '').slice(0, 10);
-                        setForm({ ...form, phone: digits });
-                        if (errors.phone) setErrors((prev) => ({ ...prev, phone: '' }));
-                      }}
-                      error={errors.phone}
-                    />
+                    <div className="field">
+                      <Field
+                        label="Phone number *"
+                        type="tel"
+                        placeholder="10-digit mobile number"
+                        value={form.phone}
+                        onChange={(v) => {
+                          const digits = String(v || '').replace(/\D/g, '').slice(0, 10);
+                          setForm({ ...form, phone: digits });
+                          if (errors.phone) setErrors((prev) => ({ ...prev, phone: '' }));
+                        }}
+                        error={errors.phone}
+                      />
+                      <MobileOtpVerifier
+                        phone={form.phone}
+                        verifiedPhone={verifiedDeliveryPhone}
+                        isVerified={Boolean(verifiedDeliveryPhone && String(form.phone || '').replace(/\D/g, '').slice(-10) === verifiedDeliveryPhone)}
+                        persistToProfile
+                        compact
+                        setToast={setToast}
+                        onVerified={(cleanPhone) => {
+                          setVerifiedDeliveryPhone(cleanPhone);
+                          setForm((prev) => ({ ...prev, phone: cleanPhone }));
+                        }}
+                      />
+                    </div>
                     <Field
                       label="Email address"
                       type="email"
@@ -1156,7 +1918,7 @@ export function CartAndCheckout({
               <p className="muted tiny" style={{ margin: '0 0 14px' }}>
                 {import.meta.env.VITE_RAZORPAY_KEY_ID
                   ? 'Secured by Razorpay Checkout — live HMAC-SHA256 verified UPI, Card & NetBanking payments.'
-                  : 'Razorpay Checkout (UPI / Card / NetBanking) is wired — online orders save as pending_razorpay until live Razorpay keys are configured.'}
+                  : 'Razorpay Checkout (UPI / Card / NetBanking / Wallets) runs in interactive Client Showcase Mode until live Razorpay API keys are configured.'}
               </p>
 
               <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
@@ -1451,6 +2213,48 @@ export function CartAndCheckout({
             </>
           )}
         </div>
+      )}
+
+      {demoGatewaySession && (
+        <RazorpayShowcaseModal
+          session={demoGatewaySession}
+          onSuccess={(verifyRes) => {
+            const activeSession = demoGatewaySession;
+            setDemoGatewaySession(null);
+            submittedOrderRef.current = true;
+            setLastOrder({
+              ...activeSession.order,
+              paymentStatus: 'Paid',
+              paymentState: 'Confirmed',
+              trackingStep: 1,
+              paymentMethod: verifyRes?.paymentMethodLabel || activeSession.order.paymentMethod,
+            });
+            setLastOrderSnapshot({
+              ...activeSession.snapshot,
+              paymentMethod: verifyRes?.paymentMethodLabel || activeSession.snapshot.paymentMethod,
+            });
+            if (onPaymentVerified) {
+              onPaymentVerified(activeSession.orderId, verifyRes);
+            } else {
+              setStep(3);
+              setPayOutcome('success');
+            }
+          }}
+          onFailure={(msg) => {
+            const orderId = demoGatewaySession.orderId;
+            setDemoGatewaySession(null);
+            submittedOrderRef.current = false;
+            setToast?.(msg || 'Payment failed. Please try again.');
+            onPaymentCancelled?.(orderId, true);
+          }}
+          onCancel={(msg) => {
+            const orderId = demoGatewaySession.orderId;
+            setDemoGatewaySession(null);
+            submittedOrderRef.current = false;
+            setToast?.(msg || 'Payment cancelled.');
+            onPaymentCancelled?.(orderId, false);
+          }}
+        />
       )}
     </>
   );

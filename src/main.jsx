@@ -366,6 +366,7 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
       name: user?.name || (sameEmail ? stored.name : '') || '',
       email: user?.email || (sameEmail ? stored.email : '') || '',
       phone: user?.phone || (sameEmail ? stored.phone : '') || '',
+      phoneVerified: Boolean(user?.phoneVerified || user?.phone_verified || (sameEmail && (stored.phoneVerified || stored.phone_verified))),
       address: user?.address || (sameEmail ? stored.address : '') || '',
       city: user?.city || (sameEmail ? stored.city : '') || '',
       pin: user?.pin || (sameEmail ? stored.pin : '') || '',
@@ -943,16 +944,22 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
             setMode((m) => (m === 'CREATOR' ? 'D2C' : m));
           }
           localStorage.setItem('blendsy-current-user', JSON.stringify(u));
-          setProfile((old) => ({
-            ...old,
-            name: data.user.name || old.name,
-            email: data.user.email || old.email,
-            phone: data.user.phone ?? old.phone,
-            address: data.user.address ?? old.address,
-            city: data.user.city ?? old.city,
-            pin: data.user.pin ?? old.pin,
-            heat: data.user.heatPreference || old.heat || 'Medium',
-          }));
+          setProfile((old) => {
+            const nextPhone = data.user.phone ?? old.phone;
+            const nextVerified = Boolean(data.user.phoneVerified || data.user.phone_verified || old.phoneVerified);
+            return {
+              ...old,
+              name: data.user.name || old.name,
+              email: data.user.email || old.email,
+              phone: nextPhone,
+              phoneVerified: nextVerified,
+              verifiedPhone: nextVerified ? (nextPhone || old.verifiedPhone || '') : (old.verifiedPhone || ''),
+              address: data.user.address ?? old.address,
+              city: data.user.city ?? old.city,
+              pin: data.user.pin ?? old.pin,
+              heat: data.user.heatPreference || old.heat || 'Medium',
+            };
+          });
         })
         .catch(() => {});
       return () => { active = false; };
@@ -1380,14 +1387,20 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
         trackingStep: sbOrder.payment_status === 'Paid' ? 1 : 0,
         deliveryStatus: 'Order Placed',
         status: 'Order Placed',
+        razorpayOrderId: sbOrder.razorpayOrderId || '',
+        amountPaise: Number(sbOrder.amountPaise || sbOrder.amount_paise || 0),
+        demoGateway: Boolean(sbOrder.demoGateway),
+        preferredMethod: preferredMethod || 'upi',
       };
 
       setOrders((prev) => [resolvedOrder, ...prev.filter((x) => x.id !== resolvedOrder.id)]);
-      setCart([]);
-      loadNotifications();
+      if (!sbOrder.demoGateway) {
+        setCart([]);
+        loadNotifications();
+      }
 
-      // Auto-activate live Razorpay Checkout whenever server returns a live Razorpay order
-      if (sbOrder.requiresOnlinePayment && sbOrder.razorpayOrderId) {
+      // Auto-activate live Razorpay Checkout whenever server returns a live Razorpay order (with keyId)
+      if (sbOrder.requiresOnlinePayment && sbOrder.razorpayOrderId && !sbOrder.demoGateway && (sbOrder.keyId || import.meta.env.VITE_RAZORPAY_KEY_ID)) {
         launchLiveRazorpayCheckout({
           orderId: sbOrder.order_id,
           razorpayOrderId: sbOrder.razorpayOrderId,
@@ -2756,6 +2769,10 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
             <ProductDetailsPage
               product={selectedProduct}
               add={add}
+              onBuyNow={(item, q) => {
+                add(item, q);
+                go('Checkout');
+              }}
               saved={wishlist}
               toggleSave={toggleWishlist}
               onBack={() =>
@@ -2822,6 +2839,41 @@ function App({ initialSession = null, onGlobalLogout, blockedNotice = '' } = {})
               moveToWishlist={moveToWishlist}
               go={go}
               onSubmitOrder={submitOrder}
+              onPaymentVerified={(orderId, verifyRes) => {
+                setCart([]);
+                setToast(`Order & Payment Confirmed — #${orderId} (${verifyRes?.razorpay_payment_id || 'Razorpay'})`);
+                setOrders((prev) =>
+                  prev.map((o) =>
+                    o.id === orderId
+                      ? {
+                          ...o,
+                          paymentStatus: 'Paid',
+                          paymentState: 'Confirmed',
+                          trackingStep: Math.max(1, Number(o.trackingStep || 0)),
+                          paymentMethod: verifyRes?.paymentMethodLabel || o.paymentMethod,
+                        }
+                      : o
+                  )
+                );
+                loadNotifications();
+                fetchSupabaseCustomerOrders()
+                  .then((sbOrders) => {
+                    if (Array.isArray(sbOrders) && sbOrders.length > 0) {
+                      setOrders(sbOrders.map(mapSupabaseOrder));
+                    }
+                  })
+                  .catch(() => {});
+                go('My Orders');
+              }}
+              onPaymentCancelled={() => {
+                fetchSupabaseCustomerOrders()
+                  .then((sbOrders) => {
+                    if (Array.isArray(sbOrders)) {
+                      setOrders(sbOrders.map(mapSupabaseOrder));
+                    }
+                  })
+                  .catch(() => {});
+              }}
               setToast={setToast}
             />
           )}
@@ -3236,6 +3288,12 @@ function RootPortalSwitch() {
   const [session, setSession] = useState(null);
   const [checking, setChecking] = useState(true);
   const [blockedNotice, setBlockedNotice] = useState('');
+  const [isRecoveryFlow, setIsRecoveryFlow] = useState(() => {
+    const h = window.location.hash || '';
+    const s = window.location.search || '';
+    const p = window.location.pathname || '';
+    return h.includes('type=recovery') || s.includes('type=recovery') || p === '/reset-password';
+  });
   const [forceLoginPrompt, setForceLoginPrompt] = useState(() => {
     // Every newly opened browser tab/link shows the Email + Password login screen first,
     // while refreshing (F5) an already-signed-in tab keeps the user in their workspace!
@@ -3257,6 +3315,17 @@ function RootPortalSwitch() {
 
   useEffect(() => {
     let active = true;
+    const authSub =
+      isSupabaseConfigured() && supabase
+        ? supabase.auth.onAuthStateChange((event) => {
+            if (!active) return;
+            if (event === 'PASSWORD_RECOVERY') {
+              setIsRecoveryFlow(true);
+              setForceLoginPrompt(true);
+              setChecking(false);
+            }
+          })
+        : null;
     const resolveSession = async () => {
       if (isSupabaseConfigured()) {
         // Purge any legacy local SQLite usr-... session from localStorage
@@ -3332,6 +3401,7 @@ function RootPortalSwitch() {
       });
     return () => {
       active = false;
+      authSub?.data?.subscription?.unsubscribe?.();
     };
   }, []);
 
@@ -3399,6 +3469,27 @@ function RootPortalSwitch() {
           <p className="muted" style={{ marginTop: 14 }}>Verifying your Blendsy session...</p>
         </div>
       </div>
+    );
+  }
+
+  if (isRecoveryFlow) {
+    return (
+      <AuthScreen
+        requireLogin
+        initialTab="reset"
+        isRecoveryLink
+        targetNotice="Enter your new password below to finish resetting your Blendsy account."
+        onPasswordResetComplete={() => {
+          setIsRecoveryFlow(false);
+          setForceLoginPrompt(true);
+          setSession({ authenticated: false });
+          window.history.replaceState({}, '', '/');
+        }}
+        onAuthenticated={() => {
+          setIsRecoveryFlow(false);
+          window.history.replaceState({}, '', '/');
+        }}
+      />
     );
   }
 

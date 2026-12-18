@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as echarts from 'echarts';
-import { Calendar, RefreshCw } from 'lucide-react';
+import { Calendar, Download, RefreshCw } from 'lucide-react';
 import { inr } from './adminApi';
 
 export const SPICE_COLORS = ['#B64B35', '#416B60', '#D98218', '#29201D', '#8C6D58', '#6B8F71', '#C87D55'];
@@ -116,6 +116,7 @@ const PRESETS = [
   { id: 'this_month', label: 'This Month' },
   { id: 'last_month', label: 'Last Month' },
   { id: 'custom', label: 'Custom' },
+  { id: 'all', label: 'All' },
 ];
 
 export function DateFilterBar({
@@ -128,6 +129,7 @@ export function DateFilterBar({
   channel,
   setChannel,
   onRefresh,
+  onExportCsv,
   loading,
 }) {
   return (
@@ -159,6 +161,18 @@ export function DateFilterBar({
               </button>
             ))}
           </div>
+          {onExportCsv && (
+            <button
+              type="button"
+              className="admin-btn sm"
+              onClick={onExportCsv}
+              disabled={loading}
+              title="Export filtered dashboard data as CSV"
+              data-testid="dashboard-export-csv"
+            >
+              <Download size={14} /> Export CSV
+            </button>
+          )}
           <button type="button" className="adm-icon-btn" onClick={onRefresh} title="Refresh live data" aria-label="Refresh live data">
             <RefreshCw size={15} className={loading ? 'adm-spin' : ''} />
           </button>

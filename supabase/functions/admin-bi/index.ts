@@ -71,16 +71,68 @@ Deno.serve(async (req: Request) => {
         hasStaffPermission(ctx, 'sales', 'view');
       if (!allowed) return jsonErr(req, 403, 'Missing analytics/dashboard view permission.');
 
-      const preset = url.searchParams.get('preset') || url.searchParams.get('range') || '30d';
+      const preset = (url.searchParams.get('preset') || url.searchParams.get('range') || '30d').toLowerCase();
       const channel = (url.searchParams.get('channel') || 'ALL').toUpperCase();
-      const days = preset === 'today' ? 1 : preset === '7d' ? 7 : preset === '90d' ? 90 : preset === '365d' ? 365 : 30;
-
       const now = new Date();
-      const endYmd = url.searchParams.get('endDate') || now.toISOString().slice(0, 10);
-      const startDateObj = url.searchParams.get('startDate')
-        ? new Date(`${url.searchParams.get('startDate')}T00:00:00.000Z`)
-        : new Date(now.getTime() - (days - 1) * 86400000);
-      const startYmd = startDateObj.toISOString().slice(0, 10);
+      const todayYmd = now.toISOString().slice(0, 10);
+      const yestYmd = new Date(now.getTime() - 86400000).toISOString().slice(0, 10);
+
+      let startYmd = todayYmd;
+      let endYmd = todayYmd;
+      let days = 30;
+      const isAllTime = preset === 'all';
+
+      if (preset === 'today') {
+        startYmd = todayYmd;
+        endYmd = todayYmd;
+        days = 1;
+      } else if (preset === 'yesterday') {
+        startYmd = yestYmd;
+        endYmd = yestYmd;
+        days = 1;
+      } else if (preset === '7d') {
+        days = 7;
+        startYmd = new Date(now.getTime() - 6 * 86400000).toISOString().slice(0, 10);
+        endYmd = todayYmd;
+      } else if (preset === 'this_month') {
+        const firstOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+        startYmd = firstOfMonth.toISOString().slice(0, 10);
+        endYmd = todayYmd;
+        days = Math.max(1, Math.round((now.getTime() - firstOfMonth.getTime()) / 86400000) + 1);
+      } else if (preset === 'last_month') {
+        const firstPrev = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1));
+        const lastPrev = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0));
+        startYmd = firstPrev.toISOString().slice(0, 10);
+        endYmd = lastPrev.toISOString().slice(0, 10);
+        days = Math.max(1, Math.round((lastPrev.getTime() - firstPrev.getTime()) / 86400000) + 1);
+      } else if (preset === 'custom') {
+        const reqStart = url.searchParams.get('startDate');
+        const reqEnd = url.searchParams.get('endDate');
+        startYmd = reqStart || new Date(now.getTime() - 14 * 86400000).toISOString().slice(0, 10);
+        endYmd = reqEnd || todayYmd;
+        const sMs = new Date(`${startYmd}T00:00:00.000Z`).getTime();
+        const eMs = new Date(`${endYmd}T00:00:00.000Z`).getTime();
+        days = Math.max(1, Math.round((eMs - sMs) / 86400000) + 1);
+      } else if (preset === '90d') {
+        days = 90;
+        startYmd = new Date(now.getTime() - 89 * 86400000).toISOString().slice(0, 10);
+        endYmd = todayYmd;
+      } else if (preset === '365d') {
+        days = 365;
+        startYmd = new Date(now.getTime() - 364 * 86400000).toISOString().slice(0, 10);
+        endYmd = todayYmd;
+      } else if (isAllTime) {
+        startYmd = '2020-01-01';
+        endYmd = todayYmd;
+        days = 3650;
+      } else {
+        days = 30;
+        startYmd = new Date(now.getTime() - 29 * 86400000).toISOString().slice(0, 10);
+        endYmd = todayYmd;
+      }
+
+      const startDateObj = new Date(`${startYmd}T00:00:00.000Z`);
+      const endDateObj = new Date(`${endYmd}T23:59:59.999Z`);
       const startIso = `${startYmd}T00:00:00.000Z`;
       const endIso = `${endYmd}T23:59:59.999Z`;
       const prevStartIso = new Date(startDateObj.getTime() - days * 86400000).toISOString();
@@ -88,8 +140,10 @@ Deno.serve(async (req: Request) => {
       let ordersQuery = service
         .from('orders')
         .select('*, order_items(*)')
-        .gte('created_at', prevStartIso)
         .order('created_at', { ascending: false });
+      if (!isAllTime) {
+        ordersQuery = ordersQuery.gte('created_at', prevStartIso);
+      }
       if (channel === 'D2C' || channel === 'B2B') {
         ordersQuery = ordersQuery.eq('channel', channel);
       }
@@ -127,8 +181,16 @@ Deno.serve(async (req: Request) => {
       ]);
 
       const rawOrders = (allOrders || []) as Record<string, unknown>[];
-      const currOrders = rawOrders.filter((o) => String(o.created_at || '') >= startIso && String(o.created_at || '') <= endIso);
-      const prevOrders = rawOrders.filter((o) => String(o.created_at || '') >= prevStartIso && String(o.created_at || '') < startIso);
+      const currOrders = isAllTime
+        ? rawOrders
+        : rawOrders.filter((o) => String(o.created_at || '') >= startIso && String(o.created_at || '') <= endIso);
+      const prevOrders = isAllTime
+        ? []
+        : rawOrders.filter((o) => String(o.created_at || '') >= prevStartIso && String(o.created_at || '') < startIso);
+      if (isAllTime && rawOrders.length > 0) {
+        const earliest = String(rawOrders[rawOrders.length - 1]?.created_at || '').slice(0, 10);
+        if (earliest) startYmd = earliest;
+      }
 
       const isActiveOrder = (o: Record<string, unknown>) =>
         String(o.fulfilment_status || '') !== 'Cancelled' && String(o.payment_status || '') !== 'Cancelled';
@@ -142,9 +204,7 @@ Deno.serve(async (req: Request) => {
       const aov = validCurr.length > 0 ? Number((totalRevenue / validCurr.length).toFixed(2)) : 0;
       const prevAov = validPrev.length > 0 ? Number((prevRevenue / validPrev.length).toFixed(2)) : 0;
 
-      const todayYmd = now.toISOString().slice(0, 10);
-      const yestYmd = new Date(now.getTime() - 86400000).toISOString().slice(0, 10);
-      const todayOrdersList = currOrders.filter((o) => String(o.created_at || '').startsWith(todayYmd));
+      const todayOrdersList = rawOrders.filter((o) => String(o.created_at || '').startsWith(todayYmd));
       const yestOrdersList = rawOrders.filter((o) => String(o.created_at || '').startsWith(yestYmd));
       const todayRevenue = Number(todayOrdersList.filter(isActiveOrder).reduce((s, o) => s + Number(o.total || 0), 0).toFixed(2));
       const yesterdayRevenue = Number(yestOrdersList.filter(isActiveOrder).reduce((s, o) => s + Number(o.total || 0), 0).toFixed(2));
@@ -171,19 +231,37 @@ Deno.serve(async (req: Request) => {
 
       // Build dailySeries across window
       const dailyMap = new Map<string, { date: string; label: string; revenue: number; prevRevenue: number; orders: number; completed: number; pending: number; cancelled: number }>();
-      const numDays = Math.min(90, Math.max(1, days));
-      for (let i = numDays - 1; i >= 0; i--) {
-        const dStr = new Date(now.getTime() - i * 86400000).toISOString().slice(0, 10);
-        dailyMap.set(dStr, {
-          date: dStr,
-          label: formatDayLabel(dStr),
-          revenue: 0,
-          prevRevenue: 0,
-          orders: 0,
-          completed: 0,
-          pending: 0,
-          cancelled: 0,
-        });
+      if (isAllTime) {
+        const dateSet = new Set<string>(currOrders.map((o) => String(o.created_at || '').slice(0, 10)).filter(Boolean));
+        if (dateSet.size === 0) dateSet.add(todayYmd);
+        const sortedDates = Array.from(dateSet).sort();
+        for (const dStr of sortedDates) {
+          dailyMap.set(dStr, {
+            date: dStr,
+            label: formatDayLabel(dStr),
+            revenue: 0,
+            prevRevenue: 0,
+            orders: 0,
+            completed: 0,
+            pending: 0,
+            cancelled: 0,
+          });
+        }
+      } else {
+        const numDays = Math.min(90, Math.max(1, days));
+        for (let i = numDays - 1; i >= 0; i--) {
+          const dStr = new Date(endDateObj.getTime() - i * 86400000).toISOString().slice(0, 10);
+          dailyMap.set(dStr, {
+            date: dStr,
+            label: formatDayLabel(dStr),
+            revenue: 0,
+            prevRevenue: 0,
+            orders: 0,
+            completed: 0,
+            pending: 0,
+            cancelled: 0,
+          });
+        }
       }
       for (const o of currOrders) {
         const dStr = String(o.created_at || '').slice(0, 10);
@@ -350,7 +428,22 @@ Deno.serve(async (req: Request) => {
         range: preset,
         channel,
         lastUpdated: now.toISOString(),
-        window: { preset, startYmd, endYmd, startIso, endIso, days },
+        window: { preset, startYmd: isAllTime && rawOrders.length === 0 ? 'All Time' : startYmd, endYmd, startIso, endIso, days },
+        exportOrders: currOrders.map((o) => ({
+          id: o.id,
+          created_at: o.created_at,
+          customer_name: o.customer_name || '',
+          customer_email: o.customer_email || '',
+          channel: o.channel || 'D2C',
+          payment_method: o.payment_method || '',
+          payment_status: o.payment_status || '',
+          fulfilment_status: o.fulfilment_status || '',
+          subtotal: Number(o.subtotal || 0),
+          discount: Number(o.discount || 0),
+          gst_tax: Number(o.gst_tax || 0),
+          delivery_fee: Number(o.delivery_fee || 0),
+          total: Number(o.total || 0),
+        })),
         executive: {
           totalRevenue,
           prevRevenue,

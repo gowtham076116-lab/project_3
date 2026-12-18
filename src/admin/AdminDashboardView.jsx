@@ -137,6 +137,92 @@ export function AdminDashboardView({ navigate, setToast, onAlertCounts }) {
 
   const trendingCollection = activeCollections.find((c) => c.collectionType === 'trending_week') || activeCollections[0];
 
+  const handleExportCsv = () => {
+    if (!bi) return;
+    const esc = (v) => {
+      const s = String(v ?? '');
+      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const presetLabels = {
+      today: 'Today',
+      yesterday: 'Yesterday',
+      '7d': 'Last 7 Days',
+      '30d': 'Last 30 Days',
+      this_month: 'This Month',
+      last_month: 'Last Month',
+      custom: 'Custom Range',
+      all: 'All Time',
+    };
+    const rangeLabel = presetLabels[preset] || preset;
+    const rows = [];
+    rows.push(['BLENDSY EXECUTIVE DASHBOARD REPORT']);
+    rows.push(['Range', rangeLabel, 'Window', `${win.startYmd} to ${win.endYmd}`, 'Channel', channel]);
+    rows.push([]);
+    rows.push(['KPI SUMMARY']);
+    rows.push(['Metric', 'Value']);
+    rows.push(['Total Revenue (INR)', overview.totalRevenue || 0]);
+    rows.push(['Total Orders', overview.totalOrders || 0]);
+    rows.push(['Average Order Value (INR)', overview.aov || 0]);
+    rows.push(['Completed Orders', overview.completedOrders || 0]);
+    rows.push(['Pending / Active Orders', overview.pendingOrders || 0]);
+    rows.push(['Cancelled Orders', overview.cancelledOrders || 0]);
+    rows.push(['Refunds (INR)', overview.refundAmount || 0]);
+    rows.push(['Total Customers', overview.totalCustomers || 0]);
+    rows.push([]);
+    rows.push(['DAILY BREAKDOWN']);
+    rows.push(['Date', 'Orders', 'Completed', 'Pending', 'Cancelled', 'Revenue (INR)']);
+    (dailySeries || []).forEach((d) => {
+      rows.push([d.date, d.orders || 0, d.completed || 0, d.pending || 0, d.cancelled || 0, d.revenue || 0]);
+    });
+    rows.push([]);
+    rows.push(['ORDERS IN SELECTED PERIOD']);
+    rows.push([
+      'Order ID',
+      'Date',
+      'Customer Name',
+      'Customer Email',
+      'Channel',
+      'Payment Method',
+      'Payment Status',
+      'Fulfilment Status',
+      'Subtotal (INR)',
+      'Discount (INR)',
+      'GST (INR)',
+      'Shipping (INR)',
+      'Total (INR)',
+    ]);
+    const ordersToExport = Array.isArray(bi.exportOrders) ? bi.exportOrders : (recentOrders || []);
+    ordersToExport.forEach((o) => {
+      rows.push([
+        o.id || '',
+        String(o.created_at || o.createdAt || '').slice(0, 19).replace('T', ' '),
+        o.customer_name || o.customerName || '',
+        o.customer_email || o.customerEmail || '',
+        o.channel || 'D2C',
+        o.payment_method || o.paymentMethod || '',
+        o.payment_status || o.paymentStatus || '',
+        o.fulfilment_status || o.status || '',
+        o.subtotal ?? '',
+        o.discount ?? '',
+        o.gst_tax ?? '',
+        o.delivery_fee ?? '',
+        o.total ?? 0,
+      ]);
+    });
+
+    const csv = '\uFEFF' + rows.map((r) => r.map(esc).join(',')).join('\r\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `blendsy-dashboard-${preset}-${channel.toLowerCase()}-${String(win.startYmd || 'all').replace(/\s+/g, '-')}-to-${win.endYmd || 'now'}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setToast?.(`Exported CSV for ${rangeLabel} (${ordersToExport.length} order(s)).`);
+  };
+
   return (
     <div className="bi-page">
       {/* 1. HEADER & DATE FILTER CONTROLS */}
@@ -169,6 +255,7 @@ export function AdminDashboardView({ navigate, setToast, onAlertCounts }) {
         channel={channel}
         setChannel={setChannel}
         onRefresh={load}
+        onExportCsv={handleExportCsv}
         loading={loading}
       />
 

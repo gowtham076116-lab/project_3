@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Building2, Check, Eye, EyeOff, ShoppingBag, X } from 'lucide-react';
 import { Field, Logo } from './SharedUI';
+import { MobileOtpVerifier } from './MobileOtpVerifier';
 import { triggerSheetsSync } from '../services/sheetsSyncService';
 import {
   hydrateSupabaseSession,
@@ -10,8 +11,20 @@ import {
   supabase,
 } from '../services/supabaseClient';
 
-export function AuthScreen({ onAuthenticated, onContinueGuest, requireLogin = false, targetNotice = '', guestCart = [], guestWishlist = [] }) {
-  const [tab, setTab] = useState('login'); // 'login' | 'register' | 'forgot' | 'reset'
+export function AuthScreen({
+  onAuthenticated,
+  onContinueGuest,
+  requireLogin = false,
+  targetNotice = '',
+  guestCart = [],
+  guestWishlist = [],
+  initialTab = 'login',
+  isRecoveryLink = false,
+  onPasswordResetComplete,
+}) {
+  const [tab, setTab] = useState(initialTab); // 'login' | 'register' | 'forgot' | 'reset'
+  const [showManualToken, setShowManualToken] = useState(false);
+  const [verifiedAuthPhone, setVerifiedAuthPhone] = useState('');
   const [loginMethod, setLoginMethod] = useState('email'); // 'email' | 'phone'
   const [accountRole, setAccountRole] = useState('customer'); // 'customer' | 'b2b'
   const [email, setEmail] = useState('');
@@ -48,11 +61,12 @@ export function AuthScreen({ onAuthenticated, onContinueGuest, requireLogin = fa
       try {
         if (isSupabaseConfigured() && supabase) {
           const { error: resetErr } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
-            redirectTo: window.location.origin,
+            redirectTo: `${window.location.origin}/reset-password`,
           });
           if (resetErr) throw new Error(resetErr.message || 'Could not send password reset email.');
-          setInfo('Password reset link & code sent to your email! Check your inbox (or spam) and click the link or paste the token below.');
-          setTab('reset');
+          setInfo(
+            `Password reset link sent to ${email.trim().toLowerCase()}! Check your inbox (or spam folder) and click the link to set your new password.`
+          );
           return;
         }
         const res = await fetch('/api/auth/forgot-password', {
@@ -86,20 +100,28 @@ export function AuthScreen({ onAuthenticated, onContinueGuest, requireLogin = fa
       try {
         if (isSupabaseConfigured() && supabase) {
           const { data: sessData } = await supabase.auth.getSession();
-          if (!sessData?.session && resetToken.trim() && email.trim()) {
-            const { error: otpErr } = await supabase.auth.verifyOtp({
-              email: email.trim().toLowerCase(),
-              token: resetToken.trim(),
-              type: 'recovery',
-            });
-            if (otpErr) throw new Error(otpErr.message || 'Invalid or expired reset token.');
+          if (!sessData?.session) {
+            if (resetToken.trim() && email.trim()) {
+              const { error: otpErr } = await supabase.auth.verifyOtp({
+                email: email.trim().toLowerCase(),
+                token: resetToken.trim(),
+                type: 'recovery',
+              });
+              if (otpErr) throw new Error(otpErr.message || 'Invalid or expired reset code.');
+            } else {
+              throw new Error('Your password reset link has expired. Please request a new reset link.');
+            }
           }
           const { error: updErr } = await supabase.auth.updateUser({ password });
           if (updErr) throw new Error(updErr.message || 'Password reset failed.');
-          setInfo('Password updated! Please sign in with your new password.');
+          await supabase.auth.signOut().catch(() => {});
+          setInfo('Password updated successfully! Please sign in with your new password.');
           setTab('login');
+          setShowManualToken(false);
+          setResetToken('');
           setPassword('');
           setConfirmPassword('');
+          onPasswordResetComplete?.();
           return;
         }
         const res = await fetch('/api/auth/reset-password', {
@@ -400,10 +422,10 @@ export function AuthScreen({ onAuthenticated, onContinueGuest, requireLogin = fa
               )}
             </>
           )}
-          {tab === 'reset' && (
+          {tab === 'reset' && (!isSupabaseConfigured() || (!isRecoveryLink && showManualToken)) && (
             <Field
-              label="Reset token *"
-              placeholder="Paste reset token"
+              label="Recovery code *"
+              placeholder="Enter 6-digit recovery code from email"
               value={resetToken}
               onChange={setResetToken}
             />
@@ -439,13 +461,26 @@ export function AuthScreen({ onAuthenticated, onContinueGuest, requireLogin = fa
             </div>
           )}
           {tab === 'login' && loginMethod === 'phone' ? (
-            <Field
-              label="Mobile number *"
-              type="tel"
-              placeholder="10-digit mobile number"
-              value={phone}
-              onChange={setPhone}
-            />
+            <div className="field">
+              <Field
+                label="Mobile number *"
+                type="tel"
+                placeholder="10-digit mobile number"
+                value={phone}
+                onChange={(v) => setPhone(String(v || '').replace(/\D/g, '').slice(0, 10))}
+              />
+              <MobileOtpVerifier
+                phone={phone}
+                verifiedPhone={verifiedAuthPhone}
+                isVerified={Boolean(verifiedAuthPhone && phone === verifiedAuthPhone)}
+                persistToProfile={false}
+                compact
+                onVerified={(cleanPhone) => {
+                  setVerifiedAuthPhone(cleanPhone);
+                  setInfo(`Mobile +91 ${cleanPhone} verified via OTP!`);
+                }}
+              />
+            </div>
           ) : tab !== 'reset' ? (
             <Field
               label="Email address *"

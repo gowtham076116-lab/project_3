@@ -73,9 +73,11 @@ function PermissionMatrixEditor({ modules, actions, value, onChange }) {
         [act]: !value?.[modKey]?.[act],
       },
     };
-    // Auto-enable 'view' if enabling create/edit/delete/export
+    // Auto-enable 'view' if enabling create/edit/delete/export; clear dependent actions if disabling 'view'
     if (act !== 'view' && next[modKey][act]) {
       next[modKey].view = true;
+    } else if (act === 'view' && !next[modKey].view) {
+      for (const a of actions) next[modKey][a] = false;
     }
     onChange(next);
   };
@@ -161,7 +163,7 @@ function PermissionMatrixEditor({ modules, actions, value, onChange }) {
   );
 }
 
-export function AdminStaffManagement({ toast, currentAdmin }) {
+export function AdminStaffManagement({ toast, currentAdmin, onRefreshAdmin }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState('directory');
@@ -329,6 +331,9 @@ export function AdminStaffManagement({ toast, currentAdmin }) {
       }
       setStaffModal(null);
       await loadOverview();
+      if (staffModal.mode === 'edit' && currentAdmin?.id && String(staffModal.id) === String(currentAdmin.id)) {
+        await onRefreshAdmin?.();
+      }
     } catch (err) {
       toast?.(err.message || 'Failed to save staff account.');
     } finally {

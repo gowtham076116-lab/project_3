@@ -212,6 +212,8 @@ export async function hydrateSupabaseSession(explicitSession = null) {
         email.split('@')[0] ||
         'Blendsy Customer',
       phone: profile?.phone || session.user.user_metadata?.phone || '',
+      phoneVerified: Boolean(profile?.phone_verified || session.user.user_metadata?.phone_verified),
+      phone_verified: Boolean(profile?.phone_verified || session.user.user_metadata?.phone_verified),
       address: profile?.address || '',
       city: profile?.city || '',
       pin: profile?.pin || '',

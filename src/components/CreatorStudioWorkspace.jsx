@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { MobileOtpVerifier } from './MobileOtpVerifier';
 import {
   Activity,
   AlertCircle,
@@ -1494,6 +1495,29 @@ export function CreatorStudioWorkspace({
           <div className="form-grid">
             <Field label="Display Name" value={profileForm.name} onChange={(v) => setProfileForm({ ...profileForm, name: v })} />
             <Field label="Spice Speciality" value={profileForm.speciality} onChange={(v) => setProfileForm({ ...profileForm, speciality: v })} />
+            <div className="field">
+              <Field
+                label="Verified Mobile Number"
+                type="tel"
+                placeholder="10-digit Indian mobile number"
+                value={profileForm.phone ?? user?.phone ?? ''}
+                onChange={(v) => {
+                  const digits = String(v || '').replace(/\D/g, '').slice(0, 10);
+                  setProfileForm({ ...profileForm, phone: digits, phoneVerified: false });
+                }}
+              />
+              <MobileOtpVerifier
+                phone={profileForm.phone ?? user?.phone ?? ''}
+                verifiedPhone={profileForm.verifiedPhone || (user?.phoneVerified ? user?.phone : '')}
+                isVerified={Boolean(profileForm.phoneVerified || user?.phoneVerified)}
+                persistToProfile
+                compact
+                setToast={setToast}
+                onVerified={(cleanPhone) => {
+                  setProfileForm((prev) => ({ ...prev, phone: cleanPhone, verifiedPhone: cleanPhone, phoneVerified: true }));
+                }}
+              />
+            </div>
             <Field label="Location" value={profileForm.location} onChange={(v) => setProfileForm({ ...profileForm, location: v })} />
             <Field label="Social Links" value={profileForm.socialLinks} onChange={(v) => setProfileForm({ ...profileForm, socialLinks: v })} />
             <div className="field wide">

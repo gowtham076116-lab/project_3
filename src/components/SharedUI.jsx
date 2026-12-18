@@ -148,7 +148,7 @@ export function ProductArt({ product }) {
   );
 }
 
-export function ProductGrid({ items, add, saved, toggleSave, b2b, onOpen }) {
+export function ProductGrid({ items, add, saved, toggleSave, b2b, onOpen, onBuyNow }) {
   return (
     <div className="product-grid">
       {items.map((p) => {
@@ -200,9 +200,25 @@ export function ProductGrid({ items, add, saved, toggleSave, b2b, onOpen }) {
                 )}
               </div>
               {isPurchasable ? (
-                <button type="button" className="add-btn" onClick={() => add(p)}>
-                  <Plus size={15} /> {b2b ? 'Add to bulk basket' : 'Add to cart'}
-                </button>
+                onBuyNow ? (
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                    <button type="button" className="add-btn" onClick={() => add(p)}>
+                      <Plus size={15} /> {b2b ? 'Add bulk' : 'Add to cart'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      style={{ minHeight: 40, padding: '8px 10px', justifyContent: 'center', fontSize: 13 }}
+                      onClick={() => onBuyNow(p)}
+                    >
+                      Buy now
+                    </button>
+                  </div>
+                ) : (
+                  <button type="button" className="add-btn" onClick={() => add(p)}>
+                    <Plus size={15} /> {b2b ? 'Add to bulk basket' : 'Add to cart'}
+                  </button>
+                )
               ) : (
                 <button type="button" className="add-btn subtle" onClick={() => onOpen?.(p)}>
                   View story <ArrowRight size={14} />

@@ -235,26 +235,31 @@ Deno.serve(async (req: Request) => {
       const rzpKeyId = (Deno.env.get('RAZORPAY_KEY_ID') || '').trim();
       const rzpKeySecret = (Deno.env.get('RAZORPAY_KEY_SECRET') || '').trim();
       if (!rzpKeyId || !rzpKeySecret) {
-        // Razorpay keys not yet configured: persist order cleanly as pending_razorpay & notify customer
-        await service
-          .from('orders')
-          .update({ payment_status: 'pending_razorpay', updated_at: new Date().toISOString() })
-          .eq('id', orderResult.order_id);
-        await notifyCustomer(
-          service,
-          ctx.userId,
-          `Order #${orderResult.order_id} Confirmed`,
-          `Your fresh spice blend order of ${orderTotalLabel} has been placed via Razorpay (pending live payment activation).`
-        );
-        triggerSheetsSyncBackground('order_created_pending_gateway');
+        // Client Showcase / Demo Gateway mode when live Razorpay keys are not yet configured
+        const demoRzpOrderId = `order_demo_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+        await Promise.all([
+          service
+            .from('payments')
+            .update({ razorpay_order_id: demoRzpOrderId, updated_at: new Date().toISOString() })
+            .eq('id', orderResult.payment_id),
+          service
+            .from('orders')
+            .update({ payment_status: 'pending_razorpay', updated_at: new Date().toISOString() })
+            .eq('id', orderResult.order_id),
+        ]);
+        triggerSheetsSyncBackground('order_created_demo_gateway');
         return jsonOk(
           req,
           {
             ...orderResult,
             payment_status: 'pending_razorpay',
-            provider: 'pending_razorpay',
-            requiresOnlinePayment: false,
-            paymentDeferred: true,
+            provider: 'razorpay_demo',
+            razorpayOrderId: demoRzpOrderId,
+            amountPaise: Number(orderResult.amount_paise),
+            currency: 'INR',
+            keyId: '',
+            requiresOnlinePayment: true,
+            demoGateway: true,
           },
           201
         );
@@ -303,20 +308,27 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    // 2. POST /verify-payment — Cryptographic Razorpay checkout signature verification
+    // 2. POST /verify-payment — Cryptographic Razorpay checkout signature verification (or Demo Gateway when secret unset)
     if (path === '/verify-payment' && method === 'POST') {
       const body = await req.json();
       const razorpayOrderId = String(body.razorpay_order_id || '').trim();
       const razorpayPaymentId = String(body.razorpay_payment_id || '').trim();
       const razorpaySignature = String(body.razorpay_signature || '').trim();
+      const paymentMethodLabel = String(body.payment_method || body.paymentMethod || '').trim().slice(0, 120);
 
-      if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+      const rzpKeySecret = (Deno.env.get('RAZORPAY_KEY_SECRET') || '').trim();
+      const isDemoVerification =
+        !rzpKeySecret &&
+        razorpayPaymentId.startsWith('pay_demo_') &&
+        razorpayOrderId.startsWith('order_demo_');
+
+      if (!razorpayOrderId || !razorpayPaymentId || (!isDemoVerification && !razorpaySignature)) {
         return jsonErr(req, 400, 'Missing Razorpay verification fields.');
       }
 
       const { data: paymentRow } = await service
         .from('payments')
-        .select('id, order_id, user_id')
+        .select('id, order_id, user_id, amount_paise')
         .eq('razorpay_order_id', razorpayOrderId)
         .maybeSingle();
 
@@ -324,52 +336,71 @@ Deno.serve(async (req: Request) => {
         return jsonErr(req, 403, 'Payment record not found for your account.');
       }
 
-      const valid = await verifyRazorpayCheckoutSignature(
-        razorpayOrderId,
-        razorpayPaymentId,
-        razorpaySignature
-      );
-
-      if (!valid) {
-        await recordAuditLog(
-          service,
-          { userId: ctx.userId, email: ctx.email, role: ctx.roles.join(',') },
-          'payment.signature_rejected',
-          'payment',
-          paymentRow.order_id,
-          { razorpayOrderId, razorpayPaymentId },
-          req
+      if (!isDemoVerification) {
+        const valid = await verifyRazorpayCheckoutSignature(
+          razorpayOrderId,
+          razorpayPaymentId,
+          razorpaySignature
         );
-        return jsonErr(req, 400, 'Invalid payment signature. Order remains unpaid.');
+
+        if (!valid) {
+          await recordAuditLog(
+            service,
+            { userId: ctx.userId, email: ctx.email, role: ctx.roles.join(',') },
+            'payment.signature_rejected',
+            'payment',
+            paymentRow.order_id,
+            { razorpayOrderId, razorpayPaymentId },
+            req
+          );
+          return jsonErr(req, 400, 'Invalid payment signature. Order remains unpaid.');
+        }
       }
 
-      const eventId = `checkout_verify:${razorpayPaymentId}`;
+      const eventId = `${isDemoVerification ? 'demo_checkout_verify' : 'checkout_verify'}:${razorpayPaymentId}`;
       const { data: confirmRes, error: confirmErr } = await service.rpc('confirm_razorpay_payment', {
         p_event_id: eventId,
         p_razorpay_order_id: razorpayOrderId,
         p_razorpay_payment_id: razorpayPaymentId,
-        p_signature: razorpaySignature,
-        p_source: 'checkout_verify',
-        p_payload: { verified_by_user: ctx.userId },
+        p_signature: isDemoVerification ? 'demo_gateway_verified' : razorpaySignature,
+        p_source: isDemoVerification ? 'demo_checkout_verify' : 'checkout_verify',
+        p_payload: { verified_by_user: ctx.userId, demo_gateway: isDemoVerification, method: body.method || '' },
       });
 
       if (confirmErr) {
         return jsonErr(req, 400, confirmErr.message);
       }
+
+      if (paymentMethodLabel) {
+        await service
+          .from('orders')
+          .update({ payment_method: paymentMethodLabel, updated_at: new Date().toISOString() })
+          .eq('id', paymentRow.order_id);
+      }
+
+      const amountLabel = `₹${(Number(paymentRow.amount_paise || 0) / 100).toLocaleString('en-IN')}`;
       await notifyCustomer(
         service,
         ctx.userId,
-        `Payment Confirmed — Order #${paymentRow.order_id}`,
-        `Your Razorpay payment (${razorpayPaymentId}) has been verified. Your Blendsy order is now confirmed!`
+        `Order & Payment Confirmed — #${paymentRow.order_id}`,
+        `Your Razorpay payment of ${amountLabel} (${razorpayPaymentId}) has been verified. Your Blendsy order is now confirmed!`
       );
       triggerSheetsSyncBackground('order_payment_verified');
-      return jsonOk(req, confirmRes);
+      return jsonOk(req, {
+        ...confirmRes,
+        order_id: paymentRow.order_id,
+        razorpay_payment_id: razorpayPaymentId,
+        payment_status: 'Paid',
+        status: 'confirmed',
+        demoGateway: isDemoVerification,
+      });
     }
 
-    // 3. POST /release-payment — Releases reservation on modal dismissal
+    // 3. POST /release-payment — Releases reservation on modal dismissal or simulated payment failure
     if (path === '/release-payment' && method === 'POST') {
       const body = await req.json();
       const orderId = String(body.orderId || '').trim();
+      const isFailed = Boolean(body.failed);
       const { data: orderRow } = await service
         .from('orders')
         .select('id, user_id, payment_status')
@@ -379,12 +410,32 @@ Deno.serve(async (req: Request) => {
       if (!orderRow || orderRow.user_id !== ctx.userId) {
         return jsonErr(req, 404, 'Order not found.');
       }
-      if (orderRow.payment_status !== 'Pending') {
+      if (!['Pending', 'pending_razorpay'].includes(String(orderRow.payment_status || ''))) {
         return jsonErr(req, 409, 'Only pending unpaid orders can be released.');
       }
 
       await service.rpc('release_expired_reservations', { p_order_id: orderId });
-      return jsonOk(req, { ok: true, orderId, status: 'Cancelled' });
+      const finalPayStatus = isFailed ? 'Failed' : 'Cancelled';
+      await Promise.all([
+        service
+          .from('orders')
+          .update({
+            payment_status: finalPayStatus,
+            fulfilment_status: 'Cancelled',
+            cancel_reason: String(body.reason || (isFailed ? 'Payment failed at gateway' : 'Payment cancelled by customer')).slice(0, 500),
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', orderId),
+        service
+          .from('payments')
+          .update({
+            status: isFailed ? 'failed' : 'failed',
+            updated_at: new Date().toISOString(),
+          })
+          .eq('order_id', orderId),
+      ]);
+      triggerSheetsSyncBackground(isFailed ? 'order_payment_failed' : 'order_payment_cancelled');
+      return jsonOk(req, { ok: true, orderId, payment_status: finalPayStatus, status: 'Cancelled' });
     }
 
     // 4. GET /orders — Owner-scoped order history

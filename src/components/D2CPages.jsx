@@ -32,6 +32,7 @@ import {
 } from '../data/catalog';
 import { Empty, Field, MobileBottomSheet, PageIntro, ProductArt, ProductGrid } from './SharedUI';
 import { EditorialLookbookSection } from './EditorialLookbookSection';
+import { MobileOtpVerifier } from './MobileOtpVerifier';
 import { resolveMediaUrl } from '../lib/storagePaths';
 import { invokeEdgeFunction, isSupabaseConfigured } from '../services/supabaseClient';
 import { triggerSheetsSync } from '../services/sheetsSyncService';
@@ -143,6 +144,11 @@ export function ExplorePage({
     return list;
   }, [catalogSource, creatorBlendItems, category, heatFilter, query, sortBy]);
 
+  const handleBuyNow = (p) => {
+    add(p);
+    go?.('Checkout');
+  };
+
   const renderShelfCard = (p, extraSubtitle, isCreatorCard = false) => {
     const isSaved = saved.some((s) => String(s) === String(p.id) || (typeof s === 'object' && String(s.id) === String(p.id)));
     return (
@@ -184,13 +190,23 @@ export function ExplorePage({
             <span>{p.heat || 'Medium'} · {p.unit || '100 g'}</span>
             <strong className="num-tabular">{Number(p.price) > 0 ? money(p.price) : 'View'}</strong>
           </div>
-          <button
-            type="button"
-            className="btn add-btn"
-            onClick={() => add(p)}
-          >
-            <Plus size={15} /> Add to cart
-          </button>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <button
+              type="button"
+              className="btn add-btn"
+              onClick={() => add(p)}
+            >
+              <Plus size={15} /> Add to cart
+            </button>
+            <button
+              type="button"
+              className="btn primary"
+              style={{ minHeight: 40, padding: '8px 10px', justifyContent: 'center', fontSize: 13 }}
+              onClick={() => handleBuyNow(p)}
+            >
+              Buy now
+            </button>
+          </div>
         </div>
       </article>
     );
@@ -364,6 +380,7 @@ export function ExplorePage({
               saved={saved}
               toggleSave={toggleSave}
               onOpen={onOpenProduct}
+              onBuyNow={handleBuyNow}
             />
           ) : (
             <Empty
@@ -457,6 +474,7 @@ export function ExplorePage({
 export function ProductDetailsPage({
   product,
   add,
+  onBuyNow,
   saved,
   toggleSave,
   onBack,
@@ -554,6 +572,15 @@ export function ProductDetailsPage({
                 <Plus size={16} /> Add {pack} to cart
               </button>
             )}
+            {isPurchasable && onBuyNow && (
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => onBuyNow({ ...product, unit: pack, price: activePrice || product.price }, qty)}
+              >
+                Buy now <ArrowRight size={15} />
+              </button>
+            )}
             <button
               type="button"
               className="btn light"
@@ -563,7 +590,7 @@ export function ProductDetailsPage({
               {isSaved ? 'Saved in Pantry' : 'Save to Pantry'}
             </button>
             <button type="button" className="btn dark" onClick={onGoStudio}>
-              <FlaskConical size={16} /> Customise in Blend Lab
+              <FlaskConical size={16} /> Create your customise blend
             </button>
           </div>
         </div>
@@ -1517,12 +1544,37 @@ export function ProfilePage({ profile, setProfile, savedCount, blendsCount, go, 
               value={profile.email}
               onChange={(v) => setProfile({ ...profile, email: v })}
             />
-            <Field
-              label="Phone number"
-              placeholder="Mobile number"
-              value={profile.phone}
-              onChange={(v) => setProfile({ ...profile, phone: v })}
-            />
+            <div className="field">
+              <Field
+                label="Phone number"
+                placeholder="10-digit Indian mobile number"
+                value={profile.phone}
+                onChange={(v) => {
+                  const digits = String(v || '').replace(/\D/g, '').slice(0, 10);
+                  setProfile({
+                    ...profile,
+                    phone: digits,
+                    phoneVerified: digits === (profile.verifiedPhone || '') ? Boolean(profile.phoneVerified) : false,
+                  });
+                }}
+              />
+              <MobileOtpVerifier
+                phone={profile.phone}
+                verifiedPhone={profile.verifiedPhone || (profile.phoneVerified ? profile.phone : user?.phoneVerified ? user?.phone : '')}
+                isVerified={Boolean(profile.phoneVerified || user?.phoneVerified)}
+                persistToProfile
+                compact
+                setToast={setToast}
+                onVerified={(cleanPhone) => {
+                  setProfile((prev) => ({
+                    ...prev,
+                    phone: cleanPhone,
+                    verifiedPhone: cleanPhone,
+                    phoneVerified: true,
+                  }));
+                }}
+              />
+            </div>
             <Field
               label="City"
               placeholder="Your city"

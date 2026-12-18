@@ -1,11 +1,20 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
+  ArrowRight,
+  Calendar,
   Check,
+  Copy,
+  Download,
   Edit3,
+  EyeOff,
   Package,
   Plus,
+  Printer,
+  RefreshCw,
   Search,
+  SlidersHorizontal,
   Trash2,
   Truck,
   Upload,
@@ -194,7 +203,9 @@ export function AdminProducts({ setToast }) {
   const [products, setProducts] = useState([]);
   const [search, setSearch] = useState('');
   const [catFilter, setCatFilter] = useState('All');
+  const [statusFilter, setStatusFilter] = useState('ALL'); // 'ALL' | 'PUBLISHED' | 'DISABLED' | 'ARCHIVED'
   const [editing, setEditing] = useState(null);
+  const [managing, setManaging] = useState(null);
   const [confirmDelete, setConfirmDelete] = useState(null);
   const [saving, setSaving] = useState(false);
 
@@ -284,12 +295,37 @@ export function AdminProducts({ setToast }) {
     }
   };
 
+  const updateProductVisibility = async (prod, patch, label) => {
+    setSaving(true);
+    try {
+      await adminFetch(`/api/admin/products/${prod.id}`, {
+        method: 'PATCH',
+        body: patch,
+      });
+      setManaging(null);
+      setToast(`"${prod.name}" ${label}.`);
+      await load();
+    } catch (err) {
+      setToast(err.message || 'Failed to update product status.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const categories = ['All', ...new Set(products.map((p) => p.kind))];
-  const visible = products.filter(
-    (p) =>
-      (catFilter === 'All' || p.kind === catFilter) &&
-      `${p.name} ${p.sku} ${p.kind} ${p.origin}`.toLowerCase().includes(search.toLowerCase())
-  );
+  const visible = products.filter((p) => {
+    const catOk = catFilter === 'All' || p.kind === catFilter;
+    const qOk = `${p.name} ${p.sku} ${p.kind} ${p.origin}`.toLowerCase().includes(search.toLowerCase());
+    const isArchived = Boolean(p.archived);
+    const isPublished = Boolean(p.published) && !isArchived;
+    const isDisabled = !Boolean(p.published) && !isArchived;
+    const stOk =
+      statusFilter === 'ALL' ||
+      (statusFilter === 'PUBLISHED' && isPublished) ||
+      (statusFilter === 'DISABLED' && isDisabled) ||
+      (statusFilter === 'ARCHIVED' && isArchived);
+    return catOk && qOk && stOk;
+  });
 
   return (
     <>
@@ -299,6 +335,12 @@ export function AdminProducts({ setToast }) {
           <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search product, SKU, origin..." />
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} style={{ height: 38, borderRadius: 8, border: '1px solid #d9cec0', padding: '0 10px' }} aria-label="Filter by product status">
+            <option value="ALL">All Status</option>
+            <option value="PUBLISHED">Published</option>
+            <option value="DISABLED">Disabled</option>
+            <option value="ARCHIVED">Archived</option>
+          </select>
           <select value={catFilter} onChange={(e) => setCatFilter(e.target.value)} style={{ height: 38, borderRadius: 8, border: '1px solid #d9cec0', padding: '0 10px' }}>
             {categories.map((c) => <option key={c} value={c}>{c}</option>)}
           </select>
@@ -347,12 +389,15 @@ export function AdminProducts({ setToast }) {
                     </span>
                   </td>
                   <td>
-                    <span className={`admin-pill ${p.published ? 'green' : 'amber'}`}>
-                      {p.published ? 'Published' : 'Unpublished'}
+                    <span className={`admin-pill ${p.archived ? 'red' : p.published ? 'green' : 'amber'}`}>
+                      {p.archived ? 'Archived' : p.published ? 'Published' : 'Disabled'}
                     </span>
                   </td>
                   <td>
                     <div style={{ display: 'flex', gap: 6 }}>
+                      <button type="button" className="admin-btn sm" onClick={() => setManaging(p)}>
+                        <SlidersHorizontal size={13} /> Manage
+                      </button>
                       <button type="button" className="admin-btn sm" onClick={() => setEditing({ ...p, isNew: false })}>
                         <Edit3 size={13} /> Edit
                       </button>
@@ -367,6 +412,83 @@ export function AdminProducts({ setToast }) {
           </table>
         </div>
       </div>
+
+      {managing && (
+        <div className="admin-modal-backdrop" onClick={() => setManaging(null)}>
+          <div className="admin-modal" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
+            <div className="admin-panel-head">
+              <h3>Manage Product Post</h3>
+              <button type="button" className="admin-btn sm" onClick={() => setManaging(null)}><X size={15} /></button>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: 12, borderRadius: 10, background: '#f6f2eb', marginBottom: 16 }}>
+              <img src={resolveMediaUrl(managing.image)} alt={managing.name} className="admin-thumb" />
+              <div style={{ flex: 1 }}>
+                <div style={{ fontWeight: 700, fontSize: 14 }}>{managing.name}</div>
+                <div style={{ fontSize: 12, color: '#6b5c53' }}>{managing.sku} · {managing.kind}</div>
+              </div>
+              <span className={`admin-pill ${managing.archived ? 'red' : managing.published ? 'green' : 'amber'}`}>
+                {managing.archived ? 'Archived' : managing.published ? 'Published' : 'Disabled'}
+              </span>
+            </div>
+
+            <div style={{ display: 'grid', gap: 10 }}>
+              <div style={{ padding: 12, border: '1px solid #e6ddd1', borderRadius: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>
+                    {managing.published && !managing.archived ? 'Disable Post' : 'Enable & Publish Post'}
+                  </div>
+                  <div style={{ fontSize: 12, color: '#77685e' }}>
+                    {managing.published && !managing.archived
+                      ? 'Temporarily hide this product post from the storefront without deleting it.'
+                      : 'Make this product post live and visible to customers again.'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={`admin-btn sm ${managing.published && !managing.archived ? '' : 'primary'}`}
+                  disabled={saving}
+                  onClick={() =>
+                    managing.published && !managing.archived
+                      ? updateProductVisibility(managing, { published: false, archived: false }, 'disabled and hidden from storefront')
+                      : updateProductVisibility(managing, { published: true, archived: false }, 'enabled and published to storefront')
+                  }
+                >
+                  <EyeOff size={13} /> {managing.published && !managing.archived ? 'Disable' : 'Enable'}
+                </button>
+              </div>
+
+              <div style={{ padding: 12, border: '1px solid #e6ddd1', borderRadius: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>
+                    {managing.archived ? 'Unarchive Post' : 'Archive Post'}
+                  </div>
+                  <div style={{ fontSize: 12, color: '#77685e' }}>
+                    {managing.archived
+                      ? 'Restore this archived product post back to your active catalogue.'
+                      : 'Archive this product post and remove it from live storefront listings.'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={`admin-btn sm ${managing.archived ? 'primary' : 'danger'}`}
+                  disabled={saving}
+                  onClick={() =>
+                    managing.archived
+                      ? updateProductVisibility(managing, { archived: false, published: true }, 'unarchived and published')
+                      : updateProductVisibility(managing, { archived: true, published: false }, 'archived and removed from storefront')
+                  }
+                >
+                  <Archive size={13} /> {managing.archived ? 'Unarchive' : 'Archive'}
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 16 }}>
+              <button type="button" className="admin-btn" onClick={() => setManaging(null)}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {editing && (
         <div className="admin-modal-backdrop" onClick={() => setEditing(null)}>
@@ -452,9 +574,14 @@ const STAGES = ['Order Placed', 'Payment Confirmed', 'Order Processing', 'Packed
 export function AdminOrders({ shippingFocus = false, setToast, focusOrderId = null, onConsumeFocusOrder }) {
   const [orders, setOrders] = useState([]);
   const [filter, setFilter] = useState('ALL');
+  const [dateFilter, setDateFilter] = useState('ALL'); // 'ALL' | 'TODAY' | 'YESTERDAY' | '7D' | 'MONTH' | 'CUSTOM'
+  const [customStart, setCustomStart] = useState(() => new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10));
+  const [customEnd, setCustomEnd] = useState(() => new Date().toISOString().slice(0, 10));
+  const [paymentFilter, setPaymentFilter] = useState('ALL'); // 'ALL' | 'PAID' | 'PENDING' | 'COD' | 'FAILED'
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState(null);
   const [form, setForm] = useState({});
+  const [busyId, setBusyId] = useState('');
 
   const load = async () => {
     const res = await adminFetch('/api/admin/orders');
@@ -470,6 +597,22 @@ export function AdminOrders({ shippingFocus = false, setToast, focusOrderId = nu
       onConsumeFocusOrder?.();
     }
   }, [focusOrderId, orders]);
+
+  const toLocalYmd = (isoStr) => {
+    if (!isoStr) return '';
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return String(isoStr).slice(0, 10);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+
+  const now = new Date();
+  const todayYmd = toLocalYmd(now.toISOString());
+  const yestYmd = toLocalYmd(new Date(now.getTime() - 86400000).toISOString());
+  const weekAgoYmd = toLocalYmd(new Date(now.getTime() - 6 * 86400000).toISOString());
+  const monthStartYmd = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
 
   const openOrder = (o) => {
     setSelected(o);
@@ -503,29 +646,205 @@ export function AdminOrders({ shippingFocus = false, setToast, focusOrderId = nu
     }
   };
 
+  const NEXT_STAGE_MAP = {
+    Pending: 'Order Processing',
+    'Order Placed': 'Order Processing',
+    'Payment Confirmed': 'Order Processing',
+    'Order Processing': 'Packed',
+    Packed: 'Shipped',
+    Shipped: 'Out for Delivery',
+    'Out for Delivery': 'Delivered',
+  };
+
+  const quickAdvanceStage = async (o, nextStage) => {
+    setBusyId(o.id);
+    try {
+      await adminFetch(`/api/admin/orders/${encodeURIComponent(o.id)}`, {
+        method: 'PATCH',
+        body: { fulfilmentStatus: nextStage },
+      });
+      setToast(`Order ${o.id} moved to ${nextStage}.`);
+      await load();
+    } catch (err) {
+      setToast(err.message);
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const printOrderInvoice = (o) => {
+    const itemsHtml = (o.items || [])
+      .map(
+        (it) =>
+          `<tr><td style="padding:6px 8px;border-bottom:1px solid #eee">${it.name} (${it.unit || '100 g'})</td><td style="padding:6px 8px;border-bottom:1px solid #eee;text-align:center">${it.qty}</td><td style="padding:6px 8px;border-bottom:1px solid #eee;text-align:right">₹${Number(it.unit_price || 0).toFixed(2)}</td><td style="padding:6px 8px;border-bottom:1px solid #eee;text-align:right">₹${(Number(it.unit_price || 0) * Number(it.qty || 1)).toFixed(2)}</td></tr>`
+      )
+      .join('');
+    const win = window.open('', '_blank', 'width=760,height=820');
+    if (!win) {
+      setToast('Please allow popups to print the invoice.');
+      return;
+    }
+    win.document.write(`<!doctype html><html><head><title>Invoice ${o.id}</title></head><body style="font-family:sans-serif;padding:28px;color:#222"><h2>Blendsy Tax Invoice</h2><p><b>Order ID:</b> ${o.id} &nbsp;|&nbsp; <b>Date:</b> ${toLocalYmd(o.created_at)} &nbsp;|&nbsp; <b>Channel:</b> ${o.channel}</p><p><b>Customer:</b> ${o.customer_name || ''} (${o.customer_email || o.customer_phone || ''})</p><p><b>Payment:</b> ${o.payment_method || 'Razorpay'} (${o.payment_status}) &nbsp;|&nbsp; <b>Status:</b> ${o.fulfilment_status}</p><table style="width:100%;border-collapse:collapse;margin-top:16px"><thead><tr style="background:#f6f2eb"><th style="padding:8px;text-align:left">Item</th><th style="padding:8px">Qty</th><th style="padding:8px;text-align:right">Unit Price</th><th style="padding:8px;text-align:right">Line Total</th></tr></thead><tbody>${itemsHtml}</tbody></table><div style="margin-top:16px;text-align:right"><p>GST: ₹${Number(o.gst_tax || 0).toFixed(2)} | Shipping: ₹${Number(o.delivery_fee || 0).toFixed(2)}</p><h3>Grand Total: ₹${Number(o.total || 0).toFixed(2)}</h3></div><script>window.print();</script></body></html>`);
+    win.document.close();
+  };
+
   const visible = orders.filter((o) => {
     const chOk = filter === 'ALL' || o.channel === filter || o.fulfilment_status === filter;
-    const qOk = `${o.id} ${o.customer_name} ${o.customer_email} ${o.awb_number}`.toLowerCase().includes(search.toLowerCase());
-    return chOk && qOk;
+    const qOk = `${o.id} ${o.customer_name} ${o.customer_email} ${o.customer_phone || ''} ${o.awb_number || ''}`.toLowerCase().includes(search.toLowerCase());
+    const orderYmd = toLocalYmd(o.created_at);
+    let dateOk = true;
+    if (dateFilter === 'TODAY') dateOk = orderYmd === todayYmd;
+    else if (dateFilter === 'YESTERDAY') dateOk = orderYmd === yestYmd;
+    else if (dateFilter === '7D') dateOk = orderYmd >= weekAgoYmd && orderYmd <= todayYmd;
+    else if (dateFilter === 'MONTH') dateOk = orderYmd >= monthStartYmd && orderYmd <= todayYmd;
+    else if (dateFilter === 'CUSTOM') dateOk = orderYmd >= customStart && orderYmd <= customEnd;
+
+    const ps = String(o.payment_status || '');
+    let payOk = true;
+    if (paymentFilter === 'PAID') payOk = ['Paid', 'Successful'].includes(ps);
+    else if (paymentFilter === 'PENDING') payOk = ['Pending', 'pending_razorpay', 'Pending Verification'].includes(ps);
+    else if (paymentFilter === 'COD') payOk = ['COD', 'COD_Pending'].includes(ps);
+    else if (paymentFilter === 'FAILED') payOk = ['Failed', 'Cancelled', 'Refunded'].includes(ps);
+
+    return chOk && qOk && dateOk && payOk;
   });
+
+  // Group visible orders under Today, Yesterday, Last 7 Days, and Earlier
+  const groupedSections = [
+    { key: 'TODAY', label: `Today (${todayYmd})`, items: [] },
+    { key: 'YESTERDAY', label: `Yesterday (${yestYmd})`, items: [] },
+    { key: 'WEEK', label: 'Last 7 Days', items: [] },
+    { key: 'EARLIER', label: 'Earlier Orders', items: [] },
+  ];
+  for (const o of visible) {
+    const ymd = toLocalYmd(o.created_at);
+    if (ymd === todayYmd) groupedSections[0].items.push(o);
+    else if (ymd === yestYmd) groupedSections[1].items.push(o);
+    else if (ymd >= weekAgoYmd) groupedSections[2].items.push(o);
+    else groupedSections[3].items.push(o);
+  }
+  const activeGroups = groupedSections.filter((g) => g.items.length > 0);
+
+  const exportOrdersCsv = () => {
+    const esc = (v) => {
+      const s = String(v ?? '');
+      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const header = [
+      'Order ID',
+      'Date',
+      'Customer',
+      'Email',
+      'Phone',
+      'Channel',
+      'Payment Method',
+      'Payment Status',
+      'Fulfilment Status',
+      'Courier',
+      'AWB',
+      'Total (INR)',
+    ];
+    const lines = [
+      header.map(esc).join(','),
+      ...visible.map((o) =>
+        [
+          o.id,
+          toLocalYmd(o.created_at),
+          o.customer_name || '',
+          o.customer_email || '',
+          o.customer_phone || '',
+          o.channel || 'D2C',
+          o.payment_method || '',
+          o.payment_status || '',
+          o.fulfilment_status || '',
+          o.courier || '',
+          o.awb_number || '',
+          Number(o.total || 0),
+        ]
+          .map(esc)
+          .join(',')
+      ),
+    ];
+    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `blendsy-orders-${dateFilter.toLowerCase()}-${todayYmd}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setToast(`Exported ${visible.length} order(s) to CSV.`);
+  };
 
   return (
     <>
-      <div className="admin-toolbar">
-        <div className="admin-search">
-          <Search size={15} />
-          <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search Order ID, customer, AWB..." />
+      <div className="admin-toolbar" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <div className="admin-search">
+            <Search size={15} />
+            <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search Order ID, customer, phone, AWB..." />
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+            {[
+              ['ALL', 'All Dates'],
+              ['TODAY', 'Today'],
+              ['YESTERDAY', 'Yesterday'],
+              ['7D', 'Last 7d'],
+              ['MONTH', 'This Month'],
+              ['CUSTOM', 'Custom'],
+            ].map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={`admin-btn sm ${dateFilter === id ? 'primary' : ''}`}
+                onClick={() => setDateFilter(id)}
+              >
+                {label}
+              </button>
+            ))}
+            <select
+              value={paymentFilter}
+              onChange={(e) => setPaymentFilter(e.target.value)}
+              style={{ height: 32, borderRadius: 8, border: '1px solid #dfd5c8', padding: '0 8px', fontSize: 12, background: '#fff', color: '#2b1d14' }}
+              aria-label="Filter by payment status"
+            >
+              <option value="ALL">All Payments</option>
+              <option value="PAID">Paid</option>
+              <option value="PENDING">Pending</option>
+              <option value="COD">COD</option>
+              <option value="FAILED">Failed / Cancelled</option>
+            </select>
+            <button type="button" className="admin-btn sm" onClick={exportOrdersCsv} title="Export filtered orders to CSV">
+              <Download size={13} /> Export CSV
+            </button>
+            <button type="button" className="admin-btn sm" onClick={load} title="Refresh orders">
+              <RefreshCw size={13} />
+            </button>
+          </div>
         </div>
+
+        {dateFilter === 'CUSTOM' && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12.5 }}>
+            <Calendar size={14} />
+            <input type="date" value={customStart} onChange={(e) => setCustomStart(e.target.value)} style={{ padding: '4px 8px', borderRadius: 7, border: '1px solid #dfd5c8' }} />
+            <span>to</span>
+            <input type="date" value={customEnd} onChange={(e) => setCustomEnd(e.target.value)} style={{ padding: '4px 8px', borderRadius: 7, border: '1px solid #dfd5c8' }} />
+          </div>
+        )}
+
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-          {['ALL', 'D2C', 'B2B', 'Order Placed', 'Packed', 'Shipped', 'Delivered', 'Cancelled'].map((f) => (
+          {['ALL', 'D2C', 'B2B', 'Order Placed', 'Order Processing', 'Packed', 'Shipped', 'Out for Delivery', 'Delivered', 'Cancelled'].map((f) => (
             <button key={f} type="button" className={`admin-btn sm ${filter === f ? 'dark' : ''}`} onClick={() => setFilter(f)}>{f}</button>
           ))}
         </div>
       </div>
 
       <div className="admin-panel" style={{ padding: 0, overflow: 'hidden' }}>
-        {visible.length === 0 ? (
-          <div style={{ padding: 24, fontSize: 13, color: '#77685e' }}>No matching orders in database.</div>
+        {activeGroups.length === 0 ? (
+          <div style={{ padding: 24, fontSize: 13, color: '#77685e' }}>
+            No matching orders found for the selected filter.
+          </div>
         ) : (
           <div className="admin-table-wrap">
             <table className="admin-table">
@@ -541,24 +860,69 @@ export function AdminOrders({ shippingFocus = false, setToast, focusOrderId = nu
                 </tr>
               </thead>
               <tbody>
-                {visible.map((o) => (
-                  <tr key={o.id}>
-                    <td><b>{o.id}</b><div style={{ fontSize: 11, color: '#8a7b70' }}>{o.created_at.slice(0, 10)}</div></td>
-                    <td><b>{o.customer_name}</b><div style={{ fontSize: 11, color: '#8a7b70' }}>{o.customer_email || o.customer_phone}</div></td>
-                    <td><span className="admin-pill">{o.channel}</span></td>
-                    <td><b>{inr(o.total)}</b></td>
-                    <td><span className={`admin-pill ${['Successful', 'Paid'].includes(o.payment_status) ? 'green' : 'amber'}`}>{o.payment_status}</span></td>
-                    <td>
-                      <span className={`admin-pill ${o.fulfilment_status === 'Delivered' ? 'green' : o.fulfilment_status === 'Cancelled' ? 'red' : 'amber'}`}>{o.fulfilment_status}</span>
-                      {o.awb_number ? <div style={{ fontSize: 11, color: '#6b5c53' }}>{o.courier} · {o.awb_number}</div> : null}
-                    </td>
-                    <td>
-                      <button type="button" className="admin-btn sm primary" onClick={() => openOrder(o)}>
-                        {shippingFocus ? <><Truck size={13} /> Ship / Track</> : 'Manage'}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {activeGroups.map((group) => {
+                  const groupTotal = group.items
+                    .filter((x) => x.fulfilment_status !== 'Cancelled')
+                    .reduce((s, x) => s + Number(x.total || 0), 0);
+                  return (
+                    <React.Fragment key={group.key}>
+                      <tr style={{ background: '#f7f2ea' }}>
+                        <td colSpan={7} style={{ padding: '8px 14px', fontSize: 12, fontWeight: 700, color: '#4a3a31' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                            <span>{group.label} · {group.items.length} order{group.items.length === 1 ? '' : 's'}</span>
+                            <span>Active Value: {inr(groupTotal)}</span>
+                          </div>
+                        </td>
+                      </tr>
+                      {group.items.map((o) => {
+                        const nextStage = NEXT_STAGE_MAP[o.fulfilment_status];
+                        return (
+                          <tr key={o.id}>
+                            <td>
+                              <b>{o.id}</b>
+                              <div style={{ fontSize: 11, color: '#8a7b70' }}>{toLocalYmd(o.created_at)}</div>
+                            </td>
+                            <td>
+                              <b>{o.customer_name}</b>
+                              <div style={{ fontSize: 11, color: '#8a7b70' }}>{o.customer_email || o.customer_phone}</div>
+                            </td>
+                            <td><span className="admin-pill">{o.channel}</span></td>
+                            <td><b>{inr(o.total)}</b></td>
+                            <td>
+                              <span className={`admin-pill ${['Successful', 'Paid'].includes(o.payment_status) ? 'green' : ['Failed', 'Cancelled'].includes(o.payment_status) ? 'red' : 'amber'}`}>
+                                {o.payment_status}
+                              </span>
+                            </td>
+                            <td>
+                              <span className={`admin-pill ${o.fulfilment_status === 'Delivered' ? 'green' : o.fulfilment_status === 'Cancelled' ? 'red' : 'amber'}`}>
+                                {o.fulfilment_status}
+                              </span>
+                              {o.awb_number ? <div style={{ fontSize: 11, color: '#6b5c53' }}>{o.courier} · {o.awb_number}</div> : null}
+                            </td>
+                            <td>
+                              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                {nextStage && o.fulfilment_status !== 'Cancelled' && (
+                                  <button
+                                    type="button"
+                                    className="admin-btn sm"
+                                    disabled={busyId === o.id}
+                                    onClick={() => quickAdvanceStage(o, nextStage)}
+                                    title={`Advance directly to ${nextStage}`}
+                                  >
+                                    {busyId === o.id ? '...' : <><ArrowRight size={12} /> {nextStage}</>}
+                                  </button>
+                                )}
+                                <button type="button" className="admin-btn sm primary" onClick={() => openOrder(o)}>
+                                  {shippingFocus ? <><Truck size={13} /> Ship / Track</> : 'Manage'}
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </React.Fragment>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -570,7 +934,24 @@ export function AdminOrders({ shippingFocus = false, setToast, focusOrderId = nu
           <div className="admin-modal" onClick={(e) => e.stopPropagation()}>
             <div className="admin-panel-head">
               <h3>Order {selected.id} ({selected.channel})</h3>
-              <button type="button" className="admin-btn sm" onClick={() => setSelected(null)}><X size={15} /></button>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  className="admin-btn sm"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(selected.id);
+                    setToast(`Copied ${selected.id}`);
+                  }}
+                >
+                  <Copy size={13} /> Copy ID
+                </button>
+                {['Paid', 'Successful'].includes(selected.payment_status) && (
+                  <button type="button" className="admin-btn sm" onClick={() => printOrderInvoice(selected)}>
+                    <Printer size={13} /> Invoice
+                  </button>
+                )}
+                <button type="button" className="admin-btn sm" onClick={() => setSelected(null)}><X size={15} /></button>
+              </div>
             </div>
             <p style={{ fontSize: 13, margin: '0 0 12px', color: '#5a4a41' }}>
               <b>{selected.customer_name}</b> · {selected.customer_phone} ·{' '}
@@ -597,6 +978,22 @@ export function AdminOrders({ shippingFocus = false, setToast, focusOrderId = nu
               </div>
             </div>
 
+            <div style={{ marginBottom: 12 }}>
+              <div style={{ fontSize: 11.5, fontWeight: 700, color: '#6b5c53', marginBottom: 6 }}>Quick Stage Switch</div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {STAGES.map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    className={`admin-btn sm ${form.fulfilmentStatus === st ? 'dark' : ''}`}
+                    onClick={() => setForm({ ...form, fulfilmentStatus: st })}
+                  >
+                    {st}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div className="admin-form-grid">
               <div className="admin-field">
                 <label>Fulfilment / 7-Stage Status</label>
@@ -607,17 +1004,41 @@ export function AdminOrders({ shippingFocus = false, setToast, focusOrderId = nu
               <div className="admin-field">
                 <label>Payment Status</label>
                 <select value={form.paymentStatus} onChange={(e) => setForm({ ...form, paymentStatus: e.target.value })}>
-                  {['Pending', 'pending_razorpay', 'Pending Verification', 'Successful', 'Paid', 'Failed', 'COD', 'COD_Pending', 'Refunded'].map((s) => <option key={s} value={s}>{s}</option>)}
+                  {['Pending', 'pending_razorpay', 'Pending Verification', 'Successful', 'Paid', 'Failed', 'COD', 'COD_Pending', 'Refunded', 'Cancelled'].map((s) => <option key={s} value={s}>{s}</option>)}
                 </select>
               </div>
               <div className="admin-field"><label>Courier Partner</label><input value={form.courier} onChange={(e) => setForm({ ...form, courier: e.target.value })} placeholder="e.g. Delhivery / Shiprocket" /></div>
               <div className="admin-field"><label>Tracking / AWB Number</label><input value={form.awbNumber} onChange={(e) => setForm({ ...form, awbNumber: e.target.value })} placeholder="AWB123456789" /></div>
+              <div className="admin-field"><label>Estimated Delivery Date</label><input type="date" value={form.estimatedDelivery || ''} onChange={(e) => setForm({ ...form, estimatedDelivery: e.target.value })} /></div>
               <div className="admin-field wide"><label>Internal Notes</label><textarea rows="2" value={form.internalNotes} onChange={(e) => setForm({ ...form, internalNotes: e.target.value })} /></div>
             </div>
 
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 14 }}>
-              <button type="button" className="admin-btn" onClick={() => setSelected(null)}>Cancel</button>
-              <button type="button" className="admin-btn primary" onClick={updateOrder}><Check size={14} /> Save Order Update</button>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginTop: 14, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', gap: 6 }}>
+                {!['Paid', 'Successful'].includes(form.paymentStatus) && (
+                  <button
+                    type="button"
+                    className="admin-btn sm"
+                    onClick={() => setForm({ ...form, paymentStatus: 'Paid' })}
+                  >
+                    Mark as Paid
+                  </button>
+                )}
+                {form.fulfilmentStatus !== 'Cancelled' && (
+                  <button
+                    type="button"
+                    className="admin-btn sm"
+                    style={{ color: '#a62b1c' }}
+                    onClick={() => setForm({ ...form, fulfilmentStatus: 'Cancelled', paymentStatus: 'Cancelled' })}
+                  >
+                    Cancel Order
+                  </button>
+                )}
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" className="admin-btn" onClick={() => setSelected(null)}>Close</button>
+                <button type="button" className="admin-btn primary" onClick={updateOrder}><Check size={14} /> Save Order Update</button>
+              </div>
             </div>
           </div>
         </div>

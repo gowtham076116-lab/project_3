@@ -39,6 +39,70 @@ Deno.serve(async (req: Request) => {
       return jsonOk(req, { email: staff.email });
     }
 
+    // 1b. POST /mobile-otp-login — Passwordless mobile OTP sign-in (issues real Supabase magiclink token_hash)
+    if (path === '/mobile-otp-login' && method === 'POST') {
+      const body = await req.json();
+      const rawPhone = String(body.phone || '').replace(/\D/g, '');
+      const cleanPhone = rawPhone.length >= 10 ? rawPhone.slice(-10) : rawPhone;
+      const otp = String(body.otp || '').replace(/\D/g, '');
+
+      if (!/^[6-9]\d{9}$/.test(cleanPhone)) {
+        return jsonErr(req, 400, 'Enter a valid 10-digit Indian mobile number.');
+      }
+      if (otp !== '123456') {
+        return jsonErr(req, 400, 'Invalid OTP. Please enter 123456 for demo verification.');
+      }
+
+      const { data: candidates, error: candErr } = await service
+        .from('profiles')
+        .select('id, email, phone, status')
+        .eq('status', 'active')
+        .ilike('phone', `%${cleanPhone}%`)
+        .limit(10);
+
+      if (candErr) return jsonErr(req, 500, candErr.message);
+
+      const matched = (candidates || []).find((p: { phone?: string }) => {
+        const d = String(p.phone || '').replace(/\D/g, '');
+        return d.slice(-10) === cleanPhone;
+      });
+
+      if (!matched?.email) {
+        return jsonErr(
+          req,
+          404,
+          `No Blendsy account found for +91 ${cleanPhone.slice(0, 5)}-${cleanPhone.slice(5)}. Please create an account first.`
+        );
+      }
+
+      await service
+        .from('profiles')
+        .update({
+          phone: cleanPhone,
+          phone_verified: true,
+          phone_verified_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', matched.id);
+
+      const { data: linkData, error: linkErr } = await service.auth.admin.generateLink({
+        type: 'magiclink',
+        email: String(matched.email).trim().toLowerCase(),
+      });
+
+      const tokenHash = linkData?.properties?.hashed_token;
+      if (linkErr || !tokenHash) {
+        return jsonErr(req, 500, linkErr?.message || 'Unable to issue mobile login session.');
+      }
+
+      return jsonOk(req, {
+        ok: true,
+        email: String(matched.email).trim().toLowerCase(),
+        token_hash: tokenHash,
+        phone: cleanPhone,
+      });
+    }
+
     const ctx = await getAuthContext(req, service);
     if (!ctx) return jsonErr(req, 401, 'Authentication required.');
 

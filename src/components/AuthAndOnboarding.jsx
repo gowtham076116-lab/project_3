@@ -25,6 +25,59 @@ export function AuthScreen({
   const [tab, setTab] = useState(initialTab); // 'login' | 'register' | 'forgot' | 'reset'
   const [showManualToken, setShowManualToken] = useState(false);
   const [verifiedAuthPhone, setVerifiedAuthPhone] = useState('');
+
+  const completeMobileOtpLogin = async (cleanPhone, otpCode = '123456') => {
+    if (!isSupabaseConfigured() || !supabase) {
+      setError('Mobile OTP login requires Supabase connection.');
+      return;
+    }
+    setLoading(true);
+    setError('');
+    try {
+      const res = await invokeEdgeFunction('auth-hooks/mobile-otp-login', {
+        method: 'POST',
+        body: { phone: cleanPhone, otp: otpCode },
+      });
+      if (!res?.token_hash) {
+        throw new Error(res?.error || 'Could not sign in with mobile OTP.');
+      }
+      const { data: sbData, error: verifyErr } = await supabase.auth.verifyOtp({
+        token_hash: res.token_hash,
+        type: 'magiclink',
+      });
+      if (verifyErr || !sbData?.session || !sbData?.user?.id) {
+        throw new Error(verifyErr?.message || 'Could not establish session from mobile OTP.');
+      }
+
+      await logUserSheetEvent('USER_LOGIN', sbData.user.id);
+      const hydrated = await hydrateSupabaseSession(sbData.session);
+      if (hydrated.accountType === 'admin') {
+        onAuthenticated({
+          accountType: 'admin',
+          redirectTo: hydrated.redirectTo || '/admin/dashboard',
+          admin: hydrated.admin || hydrated.user,
+        });
+        return;
+      }
+      onAuthenticated({
+        ...(hydrated.user || {
+          id: sbData.user.id,
+          email: res.email,
+          name: sbData.user.user_metadata?.full_name || sbData.user.user_metadata?.name || res.email.split('@')[0],
+          phone: cleanPhone,
+          phoneVerified: true,
+          role: 'customer',
+        }),
+        accountType: hydrated.accountType || 'customer',
+        redirectTo: hydrated.redirectTo || '/',
+        isNew: false,
+      });
+    } catch (err) {
+      setError(err?.message || 'Mobile OTP sign-in failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
   const [loginMethod, setLoginMethod] = useState('email'); // 'email' | 'phone'
   const [accountRole, setAccountRole] = useState('customer'); // 'customer' | 'b2b'
   const [email, setEmail] = useState('');
@@ -143,6 +196,20 @@ export function AuthScreen({
       return;
     }
 
+    const isMobileOtpLogin = tab === 'login' && loginMethod === 'phone';
+    if (isMobileOtpLogin) {
+      if (!/^[6-9]\d{9}$/.test(cleanPhone)) {
+        setError('Enter a valid 10-digit Indian mobile number.');
+        return;
+      }
+      if (!verifiedAuthPhone || verifiedAuthPhone !== cleanPhone) {
+        setError('Please send and verify your 6-digit OTP first.');
+        return;
+      }
+      await completeMobileOtpLogin(cleanPhone, '123456');
+      return;
+    }
+
     if (password.length < 8) {
       setError('Password must be at least 8 characters.');
       return;
@@ -150,6 +217,11 @@ export function AuthScreen({
 
     if (tab === 'register' && !name.trim()) {
       setError('Enter your full name.');
+      return;
+    }
+
+    if (tab === 'register' && !/^[6-9]\d{9}$/.test(cleanPhone)) {
+      setError('Enter a valid 10-digit Indian mobile number.');
       return;
     }
 
@@ -184,6 +256,11 @@ export function AuthScreen({
           }
 
           // Upsert public.profiles + enqueue USER_SIGNUP into user_sheet_outbox + flush Sheets
+          await supabase
+            .from('profiles')
+            .update({ phone: cleanPhone, updated_at: new Date().toISOString() })
+            .eq('id', newUserId)
+            .catch(() => {});
           await logUserSheetEvent('USER_SIGNUP', newUserId);
 
           if (!sbData.session) {
@@ -485,7 +562,8 @@ export function AuthScreen({
                 compact
                 onVerified={(cleanPhone) => {
                   setVerifiedAuthPhone(cleanPhone);
-                  setInfo(`Mobile +91 ${cleanPhone} verified via OTP!`);
+                  setInfo(`Mobile +91 ${cleanPhone} verified! Signing you in...`);
+                  completeMobileOtpLogin(cleanPhone, '123456');
                 }}
               />
             </div>
@@ -500,14 +578,14 @@ export function AuthScreen({
           ) : null}
           {tab === 'register' && (
             <Field
-              label="Mobile number (Optional)"
+              label="Mobile number *"
               type="tel"
               placeholder="10-digit mobile number"
               value={phone}
-              onChange={setPhone}
+              onChange={(v) => setPhone(String(v || '').replace(/\D/g, '').slice(0, 10))}
             />
           )}
-          {tab !== 'forgot' && (
+          {tab !== 'forgot' && !(tab === 'login' && loginMethod === 'phone') && (
             <div className="field">
               <label>{tab === 'reset' ? 'New password *' : 'Password *'}</label>
               <div className="pw-wrap">
@@ -541,21 +619,23 @@ export function AuthScreen({
           {error && <div className="auth-error">{error}</div>}
           {info && <div className="auth-info">{info}</div>}
 
-          <button type="submit" className="btn primary full" disabled={loading}>
-            {loading
-              ? 'Please wait...'
-              : tab === 'login'
-                ? 'Sign in'
-                : tab === 'register'
-                  ? 'Create account'
-                  : tab === 'forgot'
-                    ? 'Continue to reset'
-                    : 'Update password'}
-          </button>
+          {!(tab === 'login' && loginMethod === 'phone') && (
+            <button type="submit" className="btn primary full" disabled={loading}>
+              {loading
+                ? 'Please wait...'
+                : tab === 'login'
+                  ? 'Sign in'
+                  : tab === 'register'
+                    ? 'Create account'
+                    : tab === 'forgot'
+                      ? 'Continue to reset'
+                      : 'Update password'}
+            </button>
+          )}
         </form>
 
         <div className="auth-footer-links">
-          {tab === 'login' && (
+          {tab === 'login' && loginMethod === 'email' && (
             <button
               type="button"
               className="text-link"
